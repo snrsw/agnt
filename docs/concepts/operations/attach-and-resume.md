@@ -4,7 +4,7 @@ title: Attach and resume
 description: Handing the terminal to the official CLI for a live session (attach) or a saved conversation (resume), then taking it back.
 resource: https://github.com/snrsw/agnt/blob/main/src/terminal.rs
 tags: [operations, terminal]
-generated: { by: claude-opus-5-5, at: 2026-10-18T00:00:00Z }
+generated: { by: claude-opus-5-5, at: 2026-12-02T00:00:00Z }
 sources:
   - id: terminal-rs
     resource: https://github.com/snrsw/agnt/blob/main/src/terminal.rs
@@ -43,9 +43,20 @@ agnt does not draw the agent's screen itself. It hands the whole terminal to the
 3. Run the CLI's command as an argument array in the session's directory.
 4. When the CLI exits, take the terminal back and redraw the list.
 
+The note on how to come back is printed on the normal screen in step 1, because the list is no longer drawn after that.[^terminal-rs]
+
 The terminal is restored even when the child fails to start or agnt panics.
 
-With [Claude Code](/providers/claude-code.md), leaving the attached screen returns to the list, and the session keeps running. [Codex](/providers/codex.md) supports resume only.
+# Coming back from an attached Claude session
+
+`claude attach` runs inside Claude's own agent view, so how you leave decides where you land:[^claude-rs]
+
+| Gesture | Lands in |
+|---|---|
+| Ctrl+Z (detach) | The agnt list |
+| Left arrow or `/exit` | Claude's agent view; quitting it returns to the list |
+
+The session keeps running either way. [Codex](/providers/codex.md) supports resume only.
 
 [^terminal-rs]: src/terminal.rs
 [^claude-rs]: src/providers/claude.rs

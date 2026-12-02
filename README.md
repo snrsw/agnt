@@ -44,6 +44,10 @@ The prompt at the bottom is always live: type a task and press `Enter` to start 
 | `Ctrl+L` | Link a PR or issue URL |
 | `Ctrl+C` | Quit |
 
+### Coming back from a session
+
+`Enter` hands the terminal to the agent's own CLI until it exits. For a running Claude session that is `claude attach`, which runs inside Claude's agent view: **press `Ctrl+Z` to come back to agnt.** Leaving the session any other way (`←`, `/exit`) opens Claude's agent view instead; quit it to return. The session keeps running either way.
+
 ### Shell mode
 
 `S-Tab` puts your login shell, running on a pseudo-terminal, in the prompt box. Completion, aliases, history, and full-screen programs all work. The directory the shell ends in is where the next session starts. `S-Tab` returns to the task prompt with your text intact.
