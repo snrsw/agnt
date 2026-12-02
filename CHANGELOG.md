@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.0.5](https://github.com/snrsw/agnt/compare/0.0.4...0.0.5) - 2026-12-02
+
+### Other Changes
+- 💬(attach): tell the user Ctrl+Z returns to agnt from an attached Claude session by @snrsw in https://github.com/snrsw/agnt/pull/16
+
 ## [0.0.4](https://github.com/snrsw/agnt/compare/0.0.3...0.0.4) - 2026-11-21
 
 ### Other Changes
