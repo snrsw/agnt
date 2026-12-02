@@ -361,7 +361,7 @@ impl Adapter for ClaudeAdapter {
             program: bin.to_path_buf(),
             args: vec!["attach".into(), job_id],
             cwd: None,
-            note: "Claude owns the terminal now. Left arrow returns to its agent view; Ctrl+Z drops back here. The session keeps running either way.".into(),
+            note: ATTACH_NOTE.into(),
         })
     }
 
@@ -397,6 +397,13 @@ impl Adapter for ClaudeAdapter {
         Ok(())
     }
 }
+
+/// `claude attach` runs inside Claude's agent view, so leaving the session
+/// (Left arrow, `/exit`) lands there, not in agnt. Ctrl+Z detaches and ends
+/// the client, which hands the terminal back.
+const ATTACH_NOTE: &str = "Claude owns the terminal now. Press Ctrl+Z to come back to agnt. \
+Leaving the session another way opens Claude's agent view; quit it to return. \
+The session keeps running either way.";
 
 #[cfg(test)]
 mod tests {
@@ -558,6 +565,11 @@ mod tests {
                 .unwrap_err()
                 .is_unsupported()
         );
+    }
+
+    #[test]
+    fn attach_note_names_the_way_back_to_agnt() {
+        assert!(ATTACH_NOTE.contains("Ctrl+Z to come back to agnt"));
     }
 
     #[tokio::test]

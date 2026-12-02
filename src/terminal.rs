@@ -154,6 +154,9 @@ pub async fn handoff(
 ) -> io::Result<ExitStatus> {
     gate.pause();
     guard.release()?;
+    // The list is gone once the terminal is released, so a note set in the
+    // TUI would never be seen. Print it on the normal screen instead.
+    print_note(&plan.note);
 
     let mut cmd = tokio::process::Command::new(&plan.program);
     cmd.args(&plan.args);
@@ -166,6 +169,12 @@ pub async fn handoff(
     gate.resume();
     back?;
     result
+}
+
+fn print_note(note: &str) {
+    if !note.is_empty() {
+        eprintln!("agnt: {note}");
+    }
 }
 
 /// Run a plan without a TUI (CLI subcommands): inherit stdio, wait, return status.

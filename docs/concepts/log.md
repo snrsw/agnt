@@ -1,5 +1,8 @@
 # Update Log
 
+## 2026-12-02
+* **Update**: [Attach and resume](/operations/attach-and-resume.md) now says Ctrl+Z is the way back to agnt from an attached Claude session, since leaving it any other way opens Claude's agent view, and that the hand-off note is printed on the normal screen.
+
 ## 2026-11-11
 * **Update**: [Start](/operations/start.md) now says how a background start is confirmed: agnt refreshes right after it and keeps polling while a row is `Starting`.
 
