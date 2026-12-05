@@ -17,12 +17,14 @@ sources:
 
 | | Hide | Delete |
 |---|---|---|
-| Gesture | `Ctrl+X` (or `agnt hide`) | `Delete` / `Backspace` on an empty prompt, then Enter |
+| Gesture | `Ctrl+X` `h`, then Enter (or `agnt hide`) | `Ctrl+X` `d`, then Enter |
 | Touches | agnt's `metadata.json` only | The provider's data |
 | Running session | Keeps running, hidden | Stopped first, then deleted |
-| Undo | `Ctrl+X` again; `Ctrl+Y` shows hidden rows | None |
+| Undo | `Ctrl+X` `h` again; `Ctrl+O` shows hidden rows | None |
 
 # Hide
+
+For a running session, the hide dialog also offers `s`: stop it first, then hide it.
 
 Hiding stores a `hidden_at` marker on the session's metadata. **The marker keeps the row hidden after every refresh, and it never stops a process.**[^adr-0001]
 

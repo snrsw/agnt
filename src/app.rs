@@ -104,6 +104,10 @@ pub enum Mode {
     ChooseAction {
         key: SessionKey,
     },
+    /// Ctrl+X on a row: every operation on one session, behind one key.
+    RowMenu {
+        key: SessionKey,
+    },
     QuitConfirm,
     Message(String),
 }
@@ -293,9 +297,11 @@ pub struct App {
     pub provider_status: BTreeMap<Provider, ProviderStatus>,
     pub view: View,
     pub query: String,
+    /// Whether hidden rows are listed. Ctrl+O sets it together with
+    /// `show_history`; `agnt list --hidden` sets it alone.
     pub show_hidden: bool,
     /// Whether stopped sessions and saved history are listed. Off by default:
-    /// they outnumber live work heavily, and `z` brings them back.
+    /// they outnumber live work heavily, and Ctrl+O brings them back.
     pub show_history: bool,
     pub selected: Option<SessionKey>,
     pub mode: Mode,
@@ -554,7 +560,10 @@ impl App {
     }
 
     pub fn selected_view(&self) -> Option<SessionView> {
-        let key = self.selected.as_ref()?;
+        self.view_of(self.selected.as_ref()?)
+    }
+
+    pub fn view_of(&self, key: &SessionKey) -> Option<SessionView> {
         let session = self.sessions.get(key)?;
         Some(SessionView {
             session: session.clone(),
@@ -1035,12 +1044,14 @@ impl App {
                 }
                 _ => Vec::new(),
             },
+            // Every dialog confirms with Enter and backs out with Esc. A second
+            // choice, where there is one, is its first letter.
             Mode::HideDialog { key: target, live } => match (key.code, live) {
                 (KeyCode::Esc, _) => {
                     self.mode = Mode::Normal;
                     Vec::new()
                 }
-                (KeyCode::Char('c'), true) | (KeyCode::Char('y'), false) | (KeyCode::Enter, false) => {
+                (KeyCode::Enter, _) => {
                     self.mode = match self.hide(&target) {
                         Ok(()) => Mode::Normal,
                         Err(e) => Mode::Message(e),
@@ -1056,15 +1067,19 @@ impl App {
                 }
                 _ => Vec::new(),
             },
-            Mode::DeleteDialog { key: target, .. } => {
-                self.mode = Mode::Normal;
-                match key.code {
-                    KeyCode::Enter => vec![Effect::Delete(target)],
-                    _ => Vec::new(),
+            Mode::DeleteDialog { key: target, .. } => match key.code {
+                KeyCode::Enter => {
+                    self.mode = Mode::Normal;
+                    vec![Effect::Delete(target)]
                 }
-            }
+                KeyCode::Esc => {
+                    self.mode = Mode::Normal;
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            },
             Mode::ChooseAction { key: target } => match key.code {
-                KeyCode::Char('a') => {
+                KeyCode::Enter => {
                     self.mode = Mode::Normal;
                     vec![Effect::Attach(target)]
                 }
@@ -1078,15 +1093,20 @@ impl App {
                 }
                 _ => Vec::new(),
             },
+            Mode::RowMenu { key: target } => {
+                self.handle_row_menu(target, key.code);
+                Vec::new()
+            }
             Mode::QuitConfirm => match key.code {
-                KeyCode::Enter | KeyCode::Char('y') => {
+                KeyCode::Enter => {
                     self.should_quit = true;
                     vec![Effect::Quit]
                 }
-                _ => {
+                KeyCode::Esc => {
                     self.mode = Mode::Normal;
                     Vec::new()
                 }
+                _ => Vec::new(),
             },
             Mode::Message(_) => {
                 self.mode = Mode::Normal;
@@ -1185,52 +1205,17 @@ impl App {
             }
             KeyCode::Char('f') if ctrl => self.mode = Mode::Search,
             KeyCode::Char('r') if ctrl => return vec![Effect::Refresh],
+            // One switch for everything folded away: stopped sessions,
+            // saved history and hidden rows.
             KeyCode::Char('o') if ctrl => {
-                self.show_history = !self.show_history;
+                let on = !(self.show_history && self.show_hidden);
+                self.show_history = on;
+                self.show_hidden = on;
                 self.ensure_selection();
-            }
-            KeyCode::Char('y') if ctrl => {
-                self.show_hidden = !self.show_hidden;
-                self.ensure_selection();
-            }
-            // The Mac key labelled "delete" sends Backspace, so on an empty
-            // prompt Backspace is delete too. The dialog still asks first.
-            KeyCode::Delete | KeyCode::Backspace => {
-                if let Some(v) = self.selected_view() {
-                    self.mode = Mode::DeleteDialog {
-                        key: v.session.key.clone(),
-                        live: v.state().is_live(),
-                    };
-                }
             }
             KeyCode::Char('x') if ctrl => {
-                if let Some(v) = self.selected_view() {
-                    let k = v.session.key.clone();
-                    if v.is_hidden() {
-                        if let Err(e) = self.restore(&k) {
-                            self.mode = Mode::Message(e);
-                        }
-                    } else {
-                        self.mode = Mode::HideDialog {
-                            key: k,
-                            live: v.state().is_live(),
-                        };
-                    }
-                }
-            }
-            KeyCode::Char('g') if ctrl => {
-                if let Some(k) = self.selected.clone()
-                    && let Err(e) = self.cycle_workflow(&k)
-                {
-                    self.mode = Mode::Message(e);
-                }
-            }
-            KeyCode::Char('l') if ctrl => {
                 if let Some(k) = self.selected.clone() {
-                    self.mode = Mode::LinkInput {
-                        key: k,
-                        buffer: String::new(),
-                    };
+                    self.mode = Mode::RowMenu { key: k };
                 }
             }
 
@@ -1240,6 +1225,39 @@ impl App {
             _ => {}
         }
         Vec::new()
+    }
+
+    /// A letter in the row menu. Classifying keeps the menu open, so the
+    /// next press steps on to the next class; other keys are ignored.
+    fn handle_row_menu(&mut self, target: SessionKey, code: KeyCode) {
+        self.mode = Mode::Normal;
+        let Some(v) = self.view_of(&target) else {
+            return;
+        };
+        let live = v.state().is_live();
+        match code {
+            KeyCode::Char('h') if v.is_hidden() => {
+                if let Err(e) = self.restore(&target) {
+                    self.mode = Mode::Message(e);
+                }
+            }
+            KeyCode::Char('h') => self.mode = Mode::HideDialog { key: target, live },
+            KeyCode::Char('d') => self.mode = Mode::DeleteDialog { key: target, live },
+            KeyCode::Char('c') => {
+                self.mode = match self.cycle_workflow(&target) {
+                    Ok(()) => Mode::RowMenu { key: target },
+                    Err(e) => Mode::Message(e),
+                };
+            }
+            KeyCode::Char('l') => {
+                self.mode = Mode::LinkInput {
+                    key: target,
+                    buffer: String::new(),
+                }
+            }
+            KeyCode::Esc => {}
+            _ => self.mode = Mode::RowMenu { key: target },
+        }
     }
 
     /// Enter on a row: attach when it is running, resume when it has stopped,
@@ -1658,6 +1676,10 @@ mod tests {
         KeyEvent::new(c, KeyModifiers::NONE)
     }
 
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
     /// A session as discovery produces one. `Origin::Discovered` matters:
     /// a session the provider still lists is not history even when its state
     /// is Unknown, and the list folds on that distinction.
@@ -1794,13 +1816,56 @@ mod tests {
     fn workflow_cycles_and_persists() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = app_with(&dir, vec![session(Provider::Claude, "a", RuntimeState::Idle)]);
-        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        app.handle_key(ctrl('x'));
+        app.handle_key(key('c'));
         assert_eq!(app.selected_view().unwrap().workflow(), WorkflowState::InProgress);
+        // The menu stays open, so `c` again steps on.
+        assert!(matches!(app.mode, Mode::RowMenu { .. }));
+        app.handle_key(key('c'));
+        assert_eq!(app.selected_view().unwrap().workflow(), WorkflowState::Review);
+        app.handle_key(code(KeyCode::Esc));
+        assert_eq!(app.mode, Mode::Normal);
         let reloaded = App::load(&Paths::at(dir.path()));
         assert_eq!(
             reloaded.selected_view().unwrap().workflow(),
-            WorkflowState::InProgress
+            WorkflowState::Review
         );
+    }
+
+    /// Ctrl+X opens the row menu; each letter leads to its operation.
+    #[test]
+    fn row_menu_leads_to_each_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session(Provider::Claude, "a", RuntimeState::Idle)]);
+        let k = SessionKey::new(Provider::Claude, "a");
+
+        // Unknown letters neither act nor close the menu.
+        app.handle_key(ctrl('x'));
+        app.handle_key(key('z'));
+        assert_eq!(app.mode, Mode::RowMenu { key: k.clone() });
+
+        app.handle_key(key('l'));
+        assert!(matches!(app.mode, Mode::LinkInput { .. }));
+        app.handle_key(code(KeyCode::Esc));
+
+        app.handle_key(ctrl('x'));
+        app.handle_key(key('d'));
+        assert!(matches!(app.mode, Mode::DeleteDialog { .. }));
+        app.handle_key(code(KeyCode::Esc));
+
+        // h hides through the dialog, and on a hidden row restores at once.
+        app.handle_key(ctrl('x'));
+        app.handle_key(key('h'));
+        assert!(matches!(app.mode, Mode::HideDialog { .. }));
+        app.handle_key(code(KeyCode::Enter));
+        assert!(app.view_of(&k).unwrap().is_hidden());
+        app.handle_key(ctrl('o'));
+        app.selected = Some(k.clone());
+        app.handle_key(ctrl('x'));
+        app.handle_key(key('h'));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(!app.view_of(&k).unwrap().is_hidden());
+        assert!(app.draft.buffer.is_empty());
     }
 
     #[test]
@@ -1810,7 +1875,8 @@ mod tests {
         let mut app = app_with(&dir, vec![session(Provider::Claude, "a", RuntimeState::Idle)]);
         assert!(app.metadata_error.is_some());
         assert_eq!(app.session_keys_in_order().len(), 1);
-        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        app.handle_key(ctrl('x'));
+        app.handle_key(key('c'));
         assert!(matches!(app.mode, Mode::Message(ref m) if m.contains("cannot edit metadata")));
         assert_eq!(
             std::fs::read(Paths::at(dir.path()).metadata_json()).unwrap(),
@@ -1829,10 +1895,12 @@ mod tests {
                 true,
             )),
         );
-        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        app.handle_key(ctrl('x'));
+        app.handle_key(key('h'));
         assert!(matches!(app.mode, Mode::HideDialog { live: true, .. }));
-        // 'y' is not an option for live rows; 's' requests stop-then-hide.
+        // Other letters do nothing; 's' requests stop-then-hide.
         assert!(app.handle_key(key('y')).is_empty());
+        assert!(matches!(app.mode, Mode::HideDialog { .. }));
         let effects = app.handle_key(key('s'));
         assert!(matches!(
             effects.as_slice(),
@@ -1849,8 +1917,9 @@ mod tests {
         app.ensure_selection();
         let k = SessionKey::new(Provider::Codex, "a");
 
-        // Esc, or any other key, backs out.
-        app.handle_key(code(KeyCode::Delete));
+        // Esc backs out; other keys are ignored.
+        app.handle_key(ctrl('x'));
+        app.handle_key(key('d'));
         assert_eq!(
             app.mode,
             Mode::DeleteDialog {
@@ -1858,23 +1927,23 @@ mod tests {
                 live: false
             }
         );
+        assert!(app.handle_key(key('q')).is_empty());
+        assert!(matches!(app.mode, Mode::DeleteDialog { .. }));
         assert!(app.handle_key(code(KeyCode::Esc)).is_empty());
         assert_eq!(app.mode, Mode::Normal);
 
-        app.handle_key(code(KeyCode::Delete));
+        app.handle_key(ctrl('x'));
+        app.handle_key(key('d'));
         assert_eq!(
             app.handle_key(code(KeyCode::Enter)),
             vec![Effect::Delete(k.clone())]
         );
         assert_eq!(app.mode, Mode::Normal);
 
-        // Backspace edits a prompt with text in it, and deletes on an empty one.
-        app.handle_key(key('a'));
+        // Delete and Backspace on an empty prompt no longer delete.
         app.handle_key(code(KeyCode::Backspace));
+        app.handle_key(code(KeyCode::Delete));
         assert_eq!(app.mode, Mode::Normal);
-        assert!(app.draft.buffer.is_empty());
-        app.handle_key(code(KeyCode::Backspace));
-        assert_eq!(app.mode, Mode::DeleteDialog { key: k, live: false });
     }
 
     #[test]
@@ -1890,7 +1959,8 @@ mod tests {
         );
         // Delete, then Enter: no separate stop step. The adapter stops it.
         let k = SessionKey::new(Provider::Claude, "a");
-        app.handle_key(code(KeyCode::Delete));
+        app.handle_key(ctrl('x'));
+        app.handle_key(key('d'));
         assert_eq!(
             app.mode,
             Mode::DeleteDialog {
@@ -2650,11 +2720,11 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
         assert_eq!(app.view, View::Repository);
 
-        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
-        assert!(app.show_history);
-
-        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
-        assert!(app.show_hidden);
+        // Ctrl+O shows everything folded away, and hides it all again.
+        app.handle_key(ctrl('o'));
+        assert!(app.show_history && app.show_hidden);
+        app.handle_key(ctrl('o'));
+        assert!(!app.show_history && !app.show_hidden);
 
         app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
         assert_eq!(app.mode, Mode::Search);
@@ -2666,8 +2736,8 @@ mod tests {
             [Effect::Refresh]
         ));
 
-        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
-        assert!(matches!(app.mode, Mode::HideDialog { .. }));
+        app.handle_key(ctrl('x'));
+        assert!(matches!(app.mode, Mode::RowMenu { .. }));
         app.handle_key(code(KeyCode::Esc));
 
         // The prompt was never touched by any of it.

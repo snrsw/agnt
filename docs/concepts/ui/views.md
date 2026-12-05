@@ -30,6 +30,6 @@ Rows sort by the group's rank, then by most recent activity, then by [session ke
 
 # What is folded away
 
-History rows (stopped, or unknown and only in saved history; see [Origin](/model/origin.md)) are folded away; `Ctrl+O` shows them. Hidden rows are left out; `Ctrl+Y` shows them. `Ctrl+F` searches titles, paths, IDs, and links.
+History rows (stopped, or unknown and only in saved history; see [Origin](/model/origin.md)) are folded away, and hidden rows are left out. `Ctrl+O` shows both, and pressing it again folds them away again. `Ctrl+F` searches titles, paths, IDs, and links.
 
 [^state-rs]: src/model/state.rs

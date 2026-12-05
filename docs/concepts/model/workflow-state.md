@@ -20,7 +20,7 @@ sources:
 | `unclassified` | Unclassified (default) | 2 |
 | `done` | Done | 3 |
 
-`Ctrl+G` cycles a session through Unclassified → In progress → Review → Done → Unclassified. The Workflow [view](/ui/views.md) groups by this value.
+`Ctrl+X` `c` cycles a session through Unclassified → In progress → Review → Done → Unclassified. The row menu stays open, so pressing `c` again steps on to the next value. The Workflow [view](/ui/views.md) groups by this value.
 
 # Only the user moves it
 

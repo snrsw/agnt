@@ -22,7 +22,7 @@ A GitHub PR or issue URL becomes `PullRequest` or `Issue` with its repository an
 
 | Source | Set by | Display priority |
 |---|---|---|
-| `manual` | The user, with `Ctrl+L` | 1 |
+| `manual` | The user, with `Ctrl+X` `l` | 1 |
 | `provider` | A field the provider reports | 2 |
 | `inferred` | agnt, from evidence such as a branch name | 3 |
 

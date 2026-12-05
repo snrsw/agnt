@@ -1,6 +1,7 @@
 # Update Log
 
 ## 2026-12-06
+* **Update**: Simpler keys. `Ctrl+X` now opens a row menu (`h` hide/restore, `d` delete, `c` classify, `l` link) that replaces `Ctrl+X` hide, `Ctrl+G`, `Ctrl+L`, and `Delete`/`Backspace` on an empty prompt. `Ctrl+O` now shows hidden rows as well as history, replacing `Ctrl+Y`. Every dialog confirms with Enter and backs out with Esc. Touches [Hide and delete](/operations/hide-and-delete.md), [Workflow state](/model/workflow-state.md), [Link](/model/link.md), [Views](/ui/views.md), [Prompt](/ui/prompt.md).
 * **Update**: [Conversation pane](/ui/conversation-pane.md) now renders each turn as markdown: emphasis, headings, lists, quotes and code are styled, and tables are laid out in columns cut to fit the pane.
 * **Update**: [Prompt](/ui/prompt.md) now says Shift+Enter breaks the line in a task (Alt+Enter and Ctrl+J where the terminal cannot report Shift+Enter), and that agnt turns on the kitty keyboard protocol for it.
 

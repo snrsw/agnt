@@ -25,7 +25,7 @@ sources:
 
 # Task mode
 
-**The prompt is always live: there is no mode to enter before typing.**[^readme] Actions on the list use Ctrl chords, so typing never triggers one.
+**The prompt is always live: there is no mode to enter before typing.**[^readme] Actions on the list use Ctrl chords, so typing never triggers one. Everything that acts on one session (hide, delete, classify, link) sits behind `Ctrl+X`, which opens a menu on the selected row. Every dialog confirms with Enter and backs out with Esc.
 
 | Input | Result |
 |---|---|
@@ -38,7 +38,7 @@ sources:
 | `Ctrl+W` / `Ctrl+U` | Delete the word before the caret / clear the prompt |
 | `?` on an empty prompt | List every key |
 
-`↑` `↓` stay with the session list, so the caret moves only horizontally.[^readme] `Backspace` and `Delete` delete the selected session only when the prompt is empty (see [Hide and delete](/operations/hide-and-delete.md)).
+`↑` `↓` stay with the session list, so the caret moves only horizontally.[^readme] `Backspace` and `Delete` only edit text; deleting a session goes through `Ctrl+X` (see [Hide and delete](/operations/hide-and-delete.md)).
 
 Telling Shift+Enter from Enter needs the kitty keyboard protocol, which agnt turns on when the terminal supports it and turns off before handing the terminal to an agent's CLI. Where the terminal cannot report it, `Alt+Enter` and `Ctrl+J` break the line instead.[^terminal-rs]
 
