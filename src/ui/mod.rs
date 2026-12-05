@@ -15,6 +15,8 @@ use std::collections::BTreeMap;
 
 use crate::model::{RuntimeState, SessionView, TitleSource, View, WorkflowState, text};
 
+mod markdown;
+
 /// The palette. Named ANSI colours only, so the list wears whatever the
 /// terminal is themed with instead of fighting it: amber on a light theme is
 /// still amber on a dark one, and a user who tuned their sixteen colours gets
@@ -889,7 +891,7 @@ fn draw_conversation(frame: &mut Frame, area: Rect, app: &App) {
         };
         lines.push(Line::raw(""));
         lines.push(Line::from(Span::styled(who, style)));
-        lines.extend(turn.text.lines().map(|l| Line::raw(l.to_string())));
+        lines.extend(markdown::render(&turn.text, usize::from(inner.width)));
     }
 
     // Pin the newest turn to the bottom: scroll past whatever does not fit.
