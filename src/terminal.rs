@@ -7,8 +7,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
-use crossterm::event::{self, Event};
-use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
+use crossterm::event::{
+    self, Event, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    supports_keyboard_enhancement,
+};
 use crossterm::{cursor, execute};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -20,8 +25,37 @@ pub type Tui = Terminal<CrosstermBackend<Stdout>>;
 
 static PANIC_HOOK: Once = Once::new();
 
+/// Whether the terminal speaks the kitty keyboard protocol, asked once.
+static KEYBOARD_ENHANCED: Once = Once::new();
+static ENHANCED: AtomicBool = AtomicBool::new(false);
+/// Whether agnt's flags are currently pushed, so `restore` pops only its own.
+static PUSHED: AtomicBool = AtomicBool::new(false);
+
+/// Ask the terminal to report modifiers on keys that legacy encoding folds
+/// together. Without it Shift+Enter arrives as a plain Enter, and the prompt
+/// cannot tell "new line" from "start". Terminals that do not support the
+/// protocol are left alone; Alt+Enter and Ctrl+J still break lines there.
+fn enhance_keyboard() -> io::Result<()> {
+    KEYBOARD_ENHANCED.call_once(|| {
+        ENHANCED.store(supports_keyboard_enhancement().unwrap_or(false), Ordering::SeqCst);
+    });
+    if ENHANCED.load(Ordering::SeqCst) && !PUSHED.swap(true, Ordering::SeqCst) {
+        execute!(
+            io::stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+    }
+    Ok(())
+}
+
 /// Leave the alternate screen and raw mode. Safe to call more than once.
+///
+/// The keyboard flags are popped first, so a CLI given the terminal, or the
+/// user's shell after agnt exits, gets the keyboard the way it was.
 pub fn restore() -> io::Result<()> {
+    if PUSHED.swap(false, Ordering::SeqCst) {
+        execute!(io::stdout(), PopKeyboardEnhancementFlags)?;
+    }
     disable_raw_mode()?;
     execute!(io::stdout(), LeaveAlternateScreen, cursor::Show)
 }
@@ -47,6 +81,7 @@ impl TerminalGuard {
         install_panic_hook();
         enable_raw_mode()?;
         execute!(io::stdout(), EnterAlternateScreen)?;
+        enhance_keyboard()?;
         let terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
         Ok(Self {
             terminal,
@@ -72,6 +107,7 @@ impl TerminalGuard {
         if !self.active {
             enable_raw_mode()?;
             execute!(io::stdout(), EnterAlternateScreen)?;
+            enhance_keyboard()?;
             self.active = true;
         }
         self.terminal.clear()
