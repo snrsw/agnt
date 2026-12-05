@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.0.6](https://github.com/snrsw/agnt/compare/0.0.5...0.0.6) - 2026-12-05
+
+### Other Changes
+- ✨(prompt): move the caret with the arrow keys in the task prompt by @snrsw in https://github.com/snrsw/agnt/pull/18
+- ✨(prompt): break the line in a task with Shift+Enter by @snrsw in https://github.com/snrsw/agnt/pull/20
+- ✨(ui): render markdown in the conversation pane by @snrsw in https://github.com/snrsw/agnt/pull/21
+- ♻️(keys): put row operations behind Ctrl+X, merge show toggles, unify dialogs by @snrsw in https://github.com/snrsw/agnt/pull/22
+
 ## [0.0.5](https://github.com/snrsw/agnt/compare/0.0.4...0.0.5) - 2026-12-02
 
 ### Other Changes
