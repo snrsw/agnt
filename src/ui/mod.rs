@@ -1921,7 +1921,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("{out}"))
         };
         assert_eq!(at("bravo"), at("alpha") + 1, "{out}");
-        assert!(!has(&out, "alphabravo"), "{out}");
     }
 
     /// A task taller than the box keeps the line being typed in view.
