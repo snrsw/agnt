@@ -2,6 +2,7 @@
 
 ## 2026-12-06
 * **Update**: [Conversation pane](/ui/conversation-pane.md) now renders each turn as markdown: emphasis, headings, lists, quotes and code are styled, and tables are laid out in columns cut to fit the pane.
+* **Update**: [Prompt](/ui/prompt.md) now says Shift+Enter breaks the line in a task (Alt+Enter and Ctrl+J where the terminal cannot report Shift+Enter), and that agnt turns on the kitty keyboard protocol for it.
 
 ## 2026-12-05
 * **Update**: [Prompt](/ui/prompt.md) now has a caret: `←` `→`, `Home` / `End` and `Ctrl+A` / `Ctrl+E` move it, and typing, `Backspace`, `Delete` and `Ctrl+W` act at it. `Delete` with text in the prompt edits the text instead of opening the delete dialog.

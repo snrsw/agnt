@@ -12,6 +12,12 @@ sources:
   - id: shell-rs
     resource: https://github.com/snrsw/agnt/blob/main/src/shell.rs
     title: src/shell.rs
+  - id: app-rs
+    resource: https://github.com/snrsw/agnt/blob/main/src/app.rs
+    title: src/app.rs
+  - id: terminal-rs
+    resource: https://github.com/snrsw/agnt/blob/main/src/terminal.rs
+    title: src/terminal.rs
   - id: adr-0001
     resource: https://github.com/snrsw/agnt/blob/main/docs/adr/0001-architecture.md
     title: "ADR-0001, D4 amendment"
@@ -24,6 +30,7 @@ sources:
 | Input | Result |
 |---|---|
 | Text, then Enter | [Start](/operations/start.md) a session with that task |
+| `Shift+Enter` | Break the line; the task can span several lines[^app-rs] |
 | Enter on an empty prompt | [Attach or resume](/operations/attach-and-resume.md) the selected session |
 | `Tab` | Switch the agent between Claude and Codex |
 | `←` `→`, `Home` / `End` (`Ctrl+A` / `Ctrl+E`) | Move the caret within the text; typing and deleting happen at the caret |
@@ -32,6 +39,8 @@ sources:
 | `?` on an empty prompt | List every key |
 
 `↑` `↓` stay with the session list, so the caret moves only horizontally.[^readme] `Backspace` and `Delete` delete the selected session only when the prompt is empty (see [Hide and delete](/operations/hide-and-delete.md)).
+
+Telling Shift+Enter from Enter needs the kitty keyboard protocol, which agnt turns on when the terminal supports it and turns off before handing the terminal to an agent's CLI. Where the terminal cannot report it, `Alt+Enter` and `Ctrl+J` break the line instead.[^terminal-rs]
 
 # Shell mode
 
@@ -47,4 +56,6 @@ The ADR defers agnt owning the pty a provider's CLI runs on.[^adr-0001] That wou
 
 [^readme]: README
 [^shell-rs]: src/shell.rs
+[^app-rs]: src/app.rs
+[^terminal-rs]: src/terminal.rs
 [^adr-0001]: ADR-0001, D4 amendment

@@ -408,26 +408,49 @@ fn compose_prompt(app: &App, width: usize) -> Paragraph<'static> {
     } else {
         // At the end the caret is the `_` after the text; inside it, the
         // character under the caret is drawn reversed, the way a block
-        // cursor sits on a letter without moving the rest of the line.
+        // cursor sits on a letter without moving the rest of the line. On a
+        // line break there is no letter, so a reversed space stands in.
         let buffer = &app.draft.buffer;
         let (before, after) = buffer.split_at(app.draft.cursor());
-        spans.push(Span::raw(before.to_string()));
         let mut rest = after.chars();
-        match rest.next() {
-            None => spans.push(Span::styled("_", theme::accent())),
-            Some(c) => {
-                spans.push(Span::styled(
-                    c.to_string(),
-                    Style::default().add_modifier(Modifier::REVERSED),
-                ));
-                spans.push(Span::raw(rest.as_str().to_string()));
-            }
-        }
+        let caret = match rest.next() {
+            None => Span::styled("_", theme::accent()),
+            Some('\n') => Span::styled(" \n", Style::default().add_modifier(Modifier::REVERSED)),
+            Some(c) => Span::styled(c.to_string(), Style::default().add_modifier(Modifier::REVERSED)),
+        };
+        spans.push(Span::raw(before.to_string()));
+        spans.push(caret);
+        spans.push(Span::raw(rest.as_str().to_string()));
     }
     // Wrapping puts continuation lines at the left margin rather than under
     // the prefix: a task long enough to wrap is easier to read on full-width
-    // lines than in a column the width of what is left after it.
-    Paragraph::new(Line::from(spans)).wrap(Wrap { trim: false })
+    // lines than in a column the width of what is left after it. Line breaks
+    // from Shift+Enter start their lines there too.
+    Paragraph::new(split_lines(spans)).wrap(Wrap { trim: false })
+}
+
+/// Break a run of spans into lines at each `\n`, keeping every piece's style.
+fn split_lines(spans: Vec<Span<'static>>) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::default()];
+    for span in spans {
+        let mut parts = span.content.split('\n');
+        if let Some(first) = parts.next()
+            && !first.is_empty()
+        {
+            lines
+                .last_mut()
+                .unwrap()
+                .push_span(Span::styled(first.to_string(), span.style));
+        }
+        for part in parts {
+            let mut line = Line::default();
+            if !part.is_empty() {
+                line.push_span(Span::styled(part.to_string(), span.style));
+            }
+            lines.push(line);
+        }
+    }
+    lines
 }
 
 fn draw_compose(frame: &mut Frame, outer: Rect, prompt: Paragraph<'static>) {
@@ -436,6 +459,9 @@ fn draw_compose(frame: &mut Frame, outer: Rect, prompt: Paragraph<'static>) {
         .border_style(theme::rule());
     let area = with_margin(block.inner(outer));
     frame.render_widget(block, outer);
+    // A task taller than the box keeps its end, where the typing is, in view.
+    let lines = u16::try_from(prompt.line_count(area.width)).unwrap_or(u16::MAX);
+    let prompt = prompt.scroll((lines.saturating_sub(area.height), 0));
     frame.render_widget(prompt, area);
 }
 
@@ -909,7 +935,7 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         // is the one that comes back.
         InputMode::Shell => "shift-tab back to the list · the shell has every other key",
         InputMode::Task if !app.draft.buffer.trim().is_empty() => {
-            "enter to start · tab for agent · esc to clear"
+            "enter to start · shift-enter for a new line · tab for agent · esc to clear"
         }
         InputMode::Task => {
             "type to start a session · enter to attach · shift-tab for a shell · ? for shortcuts"
@@ -948,6 +974,7 @@ fn draw_dialog(frame: &mut Frame, area: Rect, app: &App) {
             vec![
                 "type            write a task for a new session".into(),
                 "enter           start it, or attach to the selected row when the prompt is empty".into(),
+                "shift+enter     new line in the task (also alt+enter, ctrl+j)".into(),
                 "up / down       move".into(),
                 "left / right    move the caret in the prompt; home / end (ctrl+a / ctrl+e) jump".into(),
                 "tab             the new session's agent".into(),
@@ -1855,6 +1882,61 @@ mod tests {
         assert!(typed_rows > 1, "the task should wrap, got one line:\n{full}");
         // It stops growing before it eats the list.
         assert!(typed_rows <= 6, "{full}");
+    }
+
+    /// Each line break in the task is its own row, and the caret follows
+    /// the last one.
+    #[test]
+    fn a_multi_line_task_shows_every_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session("a", "x", RuntimeState::Idle)]);
+        app.draft.buffer = "first line\nsecond line\nthird line".into();
+        let out = render(&app, 80, 24);
+        let rows: Vec<&str> = out.lines().collect();
+        let at = |needle: &str| {
+            rows.iter()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("{out}"))
+        };
+        assert_eq!(at("second line"), at("first line") + 1, "{out}");
+        assert_eq!(at("third line"), at("second line") + 1, "{out}");
+        assert!(rows[at("third line")].contains("third line_"), "{out}");
+    }
+
+    /// With the caret on a line break the lines still split where they
+    /// should; the caret is not swallowed or turned into a join.
+    #[test]
+    fn the_caret_on_a_line_break_keeps_the_lines_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session("a", "x", RuntimeState::Idle)]);
+        for c in "alpha\nbravo".chars() {
+            app.draft.insert(c);
+        }
+        for _ in 0.."bravo\n".len() {
+            app.draft.left();
+        }
+        let out = render(&app, 80, 24);
+        let rows: Vec<&str> = out.lines().collect();
+        let at = |needle: &str| {
+            rows.iter()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("{out}"))
+        };
+        assert_eq!(at("bravo"), at("alpha") + 1, "{out}");
+    }
+
+    /// A task taller than the box keeps the line being typed in view.
+    #[test]
+    fn a_tall_task_keeps_its_end_in_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session("a", "x", RuntimeState::Idle)]);
+        app.draft.buffer = (1..=20)
+            .map(|i| format!("line{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let out = render(&app, 80, 24);
+        assert!(has(&out, "line20_"), "{out}");
+        assert!(!has(&out, "line01"), "{out}");
     }
 
     /// A working provider says nothing; only a failing one is worth a line.

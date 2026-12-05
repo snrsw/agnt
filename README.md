@@ -29,6 +29,7 @@ The prompt at the bottom is always live: type a task and press `Enter` to start 
 | Key | Action |
 | --- | --- |
 | type, `Enter` | Start a session with the typed task |
+| `Shift+Enter` | New line in the task (`Alt+Enter` or `Ctrl+J` on terminals that can't report Shift+Enter) |
 | `Enter` on an empty prompt | Attach to the selected session |
 | `↑` `↓` | Move |
 | `←` `→`, `Home` / `End` (`Ctrl+A` / `Ctrl+E`) | Move the caret in the prompt |
