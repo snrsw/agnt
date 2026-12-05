@@ -404,8 +404,23 @@ fn compose_prompt(app: &App, width: usize) -> Paragraph<'static> {
     if app.draft.buffer.is_empty() {
         spans.push(Span::styled("Describe a task for a new session", theme::muted()));
     } else {
-        spans.push(Span::raw(app.draft.buffer.clone()));
-        spans.push(Span::styled("_", theme::accent()));
+        // At the end the caret is the `_` after the text; inside it, the
+        // character under the caret is drawn reversed, the way a block
+        // cursor sits on a letter without moving the rest of the line.
+        let buffer = &app.draft.buffer;
+        let (before, after) = buffer.split_at(app.draft.cursor());
+        spans.push(Span::raw(before.to_string()));
+        let mut rest = after.chars();
+        match rest.next() {
+            None => spans.push(Span::styled("_", theme::accent())),
+            Some(c) => {
+                spans.push(Span::styled(
+                    c.to_string(),
+                    Style::default().add_modifier(Modifier::REVERSED),
+                ));
+                spans.push(Span::raw(rest.as_str().to_string()));
+            }
+        }
     }
     // Wrapping puts continuation lines at the left margin rather than under
     // the prefix: a task long enough to wrap is easier to read on full-width
@@ -932,6 +947,7 @@ fn draw_dialog(frame: &mut Frame, area: Rect, app: &App) {
                 "type            write a task for a new session".into(),
                 "enter           start it, or attach to the selected row when the prompt is empty".into(),
                 "up / down       move".into(),
+                "left / right    move the caret in the prompt; home / end (ctrl+a / ctrl+e) jump".into(),
                 "tab             the new session's agent".into(),
                 "shift-tab       put your shell in the text area, and come back from it".into(),
                 "                it is a real terminal: completion, abbreviations and history".into(),
