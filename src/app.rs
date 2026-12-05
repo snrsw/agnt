@@ -173,7 +173,7 @@ impl NewSession {
     pub fn delete_word(&mut self) {
         let at = self.cursor();
         let head = self.buffer[..at].trim_end();
-        let cut = head.rfind(' ').map(|i| i + 1).unwrap_or(0);
+        let cut = head.rfind([' ', '\n']).map(|i| i + 1).unwrap_or(0);
         self.buffer.replace_range(cut..at, "");
         self.set_cursor(cut);
     }
@@ -1131,6 +1131,15 @@ impl App {
         }
 
         match key.code {
+            // Shift+Enter breaks the line. Terminals without the kitty
+            // keyboard protocol send Shift+Enter as a plain Enter, so the
+            // chords that survive legacy encoding — Alt+Enter and Ctrl+J —
+            // do the same.
+            KeyCode::Enter if key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
+                self.draft.insert('\n');
+            }
+            KeyCode::Char('j') if ctrl => self.draft.insert('\n'),
+
             // Enter acts on the prompt when it has something, and on the
             // selected row when it does not.
             KeyCode::Enter => {
@@ -2597,6 +2606,40 @@ mod tests {
         assert_eq!(d.buffer, "日é語");
         d.right();
         assert_eq!(d.cursor(), d.buffer.len());
+    }
+
+    /// Shift+Enter breaks the line; plain Enter still starts the session
+    /// with the whole multi-line task.
+    #[test]
+    fn shift_enter_breaks_the_line_and_enter_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![]);
+        app.shell_cwd = dir.path().to_path_buf();
+        for c in "fix it".chars() {
+            app.handle_key(key(c));
+        }
+        assert!(
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT))
+                .is_empty()
+        );
+        app.handle_key(key('a'));
+        // Where Shift+Enter is not told apart, Alt+Enter and Ctrl+J do it.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        app.handle_key(key('b'));
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        app.handle_key(key('c'));
+        assert_eq!(app.draft.buffer, "fix it\na\nb\nc");
+
+        // Ctrl+W stops at a line break.
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(app.draft.buffer, "fix it\na\nb\n");
+
+        match app.handle_key(code(KeyCode::Enter)).as_slice() {
+            [Effect::Start { request, .. }] => {
+                assert_eq!(request.prompt.as_deref(), Some("fix it\na\nb"));
+            }
+            other => panic!("expected a start, got {other:?}"),
+        }
     }
 
     #[test]
