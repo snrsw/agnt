@@ -1,5 +1,8 @@
 # Update Log
 
+## 2026-12-05
+* **Update**: [Prompt](/ui/prompt.md) now has a caret: `←` `→`, `Home` / `End` and `Ctrl+A` / `Ctrl+E` move it, and typing, `Backspace`, `Delete` and `Ctrl+W` act at it. `Delete` with text in the prompt edits the text instead of opening the delete dialog.
+
 ## 2026-12-02
 * **Update**: [Attach and resume](/operations/attach-and-resume.md) now says Ctrl+Z is the way back to agnt from an attached Claude session, since leaving it any other way opens Claude's agent view, and that the hand-off note is printed on the normal screen.
 

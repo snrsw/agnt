@@ -114,6 +114,11 @@ pub enum Mode {
 pub struct NewSession {
     pub buffer: String,
     pub provider: Provider,
+    /// Where the caret is, counted in characters from the end of `buffer`.
+    /// Counting from the end means 0 is "after the last character", so code
+    /// that sets or clears `buffer` directly leaves the caret where typing
+    /// expects it. Every edit clamps it first, so a stale value is harmless.
+    back: usize,
 }
 
 impl NewSession {
@@ -121,7 +126,83 @@ impl NewSession {
         Self {
             buffer: String::new(),
             provider,
+            back: 0,
         }
+    }
+
+    /// The caret's byte offset in `buffer`, which is where typing lands.
+    pub fn cursor(&self) -> usize {
+        let chars = self.buffer.chars().count();
+        let at = chars - self.back.min(chars);
+        self.buffer
+            .char_indices()
+            .nth(at)
+            .map(|(i, _)| i)
+            .unwrap_or(self.buffer.len())
+    }
+
+    fn set_cursor(&mut self, byte: usize) {
+        self.back = self.buffer[byte..].chars().count();
+    }
+
+    pub fn insert(&mut self, c: char) {
+        let at = self.cursor();
+        self.buffer.insert(at, c);
+        self.set_cursor(at + c.len_utf8());
+    }
+
+    /// Delete the character before the caret.
+    pub fn backspace(&mut self) {
+        let at = self.cursor();
+        if let Some((i, _)) = self.buffer[..at].char_indices().next_back() {
+            self.buffer.remove(i);
+            self.set_cursor(i);
+        }
+    }
+
+    /// Delete the character under the caret.
+    pub fn delete(&mut self) {
+        let at = self.cursor();
+        if at < self.buffer.len() {
+            self.buffer.remove(at);
+            self.set_cursor(at);
+        }
+    }
+
+    /// Delete the word before the caret, and the spaces after it.
+    pub fn delete_word(&mut self) {
+        let at = self.cursor();
+        let head = self.buffer[..at].trim_end();
+        let cut = head.rfind(' ').map(|i| i + 1).unwrap_or(0);
+        self.buffer.replace_range(cut..at, "");
+        self.set_cursor(cut);
+    }
+
+    pub fn clear(&mut self) {
+        self.buffer.clear();
+        self.back = 0;
+    }
+
+    pub fn left(&mut self) {
+        let at = self.cursor();
+        if let Some((i, _)) = self.buffer[..at].char_indices().next_back() {
+            self.set_cursor(i);
+        }
+    }
+
+    pub fn right(&mut self) {
+        let at = self.cursor();
+        if let Some(c) = self.buffer[at..].chars().next() {
+            self.set_cursor(at + c.len_utf8());
+        }
+    }
+
+    pub fn home(&mut self) {
+        self.set_cursor(0);
+    }
+
+    pub fn end(&mut self) {
+        self.back = 0;
     }
 }
 
@@ -1057,7 +1138,7 @@ impl App {
                     let draft = self.draft.clone();
                     let effects = self.submit_new_session(&draft);
                     if !effects.is_empty() {
-                        self.draft.buffer.clear();
+                        self.draft.clear();
                     }
                     return effects;
                 }
@@ -1074,17 +1155,19 @@ impl App {
                 };
             }
 
-            // Editing the prompt.
-            KeyCode::Backspace if !self.draft.buffer.is_empty() => {
-                self.draft.buffer.pop();
-            }
-            KeyCode::Char('u') if ctrl => self.draft.buffer.clear(),
-            KeyCode::Char('w') if ctrl => {
-                let trimmed = self.draft.buffer.trim_end();
-                let cut = trimmed.rfind(' ').map(|i| i + 1).unwrap_or(0);
-                self.draft.buffer.truncate(cut);
-            }
-            KeyCode::Esc => self.draft.buffer.clear(),
+            // Editing the prompt. Up and Down belong to the list, so only
+            // the horizontal keys move the caret.
+            KeyCode::Backspace if !self.draft.buffer.is_empty() => self.draft.backspace(),
+            KeyCode::Delete if !self.draft.buffer.is_empty() => self.draft.delete(),
+            KeyCode::Left => self.draft.left(),
+            KeyCode::Right => self.draft.right(),
+            KeyCode::Home => self.draft.home(),
+            KeyCode::Char('a') if ctrl => self.draft.home(),
+            KeyCode::End => self.draft.end(),
+            KeyCode::Char('e') if ctrl => self.draft.end(),
+            KeyCode::Char('u') if ctrl => self.draft.clear(),
+            KeyCode::Char('w') if ctrl => self.draft.delete_word(),
+            KeyCode::Esc => self.draft.clear(),
 
             // Actions.
             KeyCode::Char('t') if ctrl => {
@@ -1144,7 +1227,7 @@ impl App {
 
             // `?` is a shortcut only when it would otherwise start a sentence.
             KeyCode::Char('?') if self.draft.buffer.is_empty() => self.mode = Mode::Shortcuts,
-            KeyCode::Char(c) if !ctrl => self.draft.buffer.push(c),
+            KeyCode::Char(c) if !ctrl => self.draft.insert(c),
             _ => {}
         }
         Vec::new()
@@ -2460,6 +2543,60 @@ mod tests {
         assert_eq!(app.draft.buffer, "fix the flaky ");
         app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         assert!(app.draft.buffer.is_empty());
+    }
+
+    /// Left and Right move the caret, and typing and deleting happen there.
+    #[test]
+    fn arrows_move_the_caret_in_the_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![]);
+        for c in "fix tst".chars() {
+            app.handle_key(key(c));
+        }
+        app.handle_key(code(KeyCode::Left));
+        app.handle_key(code(KeyCode::Left));
+        app.handle_key(key('e'));
+        assert_eq!(app.draft.buffer, "fix test");
+
+        app.handle_key(code(KeyCode::Home));
+        app.handle_key(code(KeyCode::Delete));
+        app.handle_key(key('m'));
+        assert_eq!(app.draft.buffer, "mix test");
+
+        // Backspace at the start has nothing before it; while there is text
+        // it never falls through to deleting the selected session.
+        app.handle_key(code(KeyCode::Left));
+        app.handle_key(code(KeyCode::Backspace));
+        assert_eq!(app.draft.buffer, "mix test");
+        assert_eq!(app.mode, Mode::Normal);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        app.handle_key(code(KeyCode::Right));
+        app.handle_key(key('s'));
+        assert_eq!(app.draft.buffer, "mix tests");
+
+        // Ctrl+W deletes the word before the caret, not the last word.
+        for _ in 0..5 {
+            app.handle_key(code(KeyCode::Left));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(app.draft.buffer, "tests");
+        assert_eq!(app.draft.cursor(), 0);
+    }
+
+    #[test]
+    fn the_caret_handles_wide_characters() {
+        let mut d = NewSession::new(Provider::Claude);
+        for c in "日本語".chars() {
+            d.insert(c);
+        }
+        d.left();
+        d.backspace();
+        assert_eq!(d.buffer, "日語");
+        d.insert('é');
+        assert_eq!(d.buffer, "日é語");
+        d.right();
+        assert_eq!(d.cursor(), d.buffer.len());
     }
 
     #[test]

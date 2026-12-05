@@ -26,7 +26,12 @@ sources:
 | Text, then Enter | [Start](/operations/start.md) a session with that task |
 | Enter on an empty prompt | [Attach or resume](/operations/attach-and-resume.md) the selected session |
 | `Tab` | Switch the agent between Claude and Codex |
+| `←` `→`, `Home` / `End` (`Ctrl+A` / `Ctrl+E`) | Move the caret within the text; typing and deleting happen at the caret |
+| `Backspace` / `Delete` with text | Delete the character before / under the caret |
+| `Ctrl+W` / `Ctrl+U` | Delete the word before the caret / clear the prompt |
 | `?` on an empty prompt | List every key |
+
+`↑` `↓` stay with the session list, so the caret moves only horizontally.[^readme] `Backspace` and `Delete` delete the selected session only when the prompt is empty (see [Hide and delete](/operations/hide-and-delete.md)).
 
 # Shell mode
 
