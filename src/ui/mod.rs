@@ -982,15 +982,11 @@ fn draw_dialog(frame: &mut Frame, area: Rect, app: &App) {
                 "".into(),
                 "ctrl+t          cycle view: status, repository, workflow".into(),
                 "ctrl+f          search".into(),
-                "ctrl+o          show stopped sessions and saved history".into(),
-                "ctrl+y          show hidden rows".into(),
+                "ctrl+o          show everything folded away: stopped, history, hidden".into(),
                 "ctrl+r          refresh".into(),
+                "ctrl+x          act on the selected row: hide, delete, classify, link".into(),
                 "".into(),
-                "ctrl+x          hide the selected row, or restore it".into(),
-                "delete / bksp   on an empty prompt: delete the selected session for good (asks first)".into(),
-                "ctrl+g          change its classification".into(),
-                "ctrl+l          attach a PR or issue URL to it".into(),
-                "".into(),
+                "in a dialog     enter confirms, esc backs out".into(),
                 "ctrl+u / ctrl+w clear the prompt / delete a word".into(),
                 "ctrl+c          quit. Sessions keep running; see docs/design.md §7".into(),
                 "".into(),
@@ -1013,11 +1009,9 @@ fn draw_dialog(frame: &mut Frame, area: Rect, app: &App) {
                 "Hides the row from this list. History stays in the tool; nothing is deleted.".into(),
             ];
             if *live {
-                lines.push(
-                    "It is running.  c: keep running and hide   s: stop first, then hide   Esc: back".into(),
-                );
+                lines.push("It is running.  Enter: hide, keep it running   s: stop first, then hide   Esc: back".into());
             } else {
-                lines.push("y / Enter: hide   Esc: back".into());
+                lines.push("Enter: hide   Esc: back".into());
             }
             ("Hide", lines)
         }
@@ -1036,13 +1030,33 @@ fn draw_dialog(frame: &mut Frame, area: Rect, app: &App) {
             "Choose an operation",
             vec![
                 format!("target: {}", key.qualified()),
-                "The execution state is undecidable.  a: attach to a running conversation   r: resume a saved one   Esc: back"
+                "The execution state is undecidable.  Enter: attach to a running conversation   r: resume a saved one   Esc: back"
                     .into(),
             ],
         ),
+        Mode::RowMenu { key } => {
+            let (hide, class) = match app.view_of(key) {
+                Some(v) => (
+                    if v.is_hidden() { "restore" } else { "hide" },
+                    v.meta.workflow.label(),
+                ),
+                None => ("hide", "-"),
+            };
+            (
+                "Session",
+                vec![
+                    format!("target: {}", key.qualified()),
+                    format!("h  {hide}"),
+                    "d  delete for good (asks first)".into(),
+                    format!("c  classify: {class}  (press again for the next)"),
+                    "l  link a PR or issue URL".into(),
+                    "Esc: back".into(),
+                ],
+            )
+        }
         Mode::QuitConfirm => (
             "Leave the list",
-            vec![app.quit_note(), "Enter / y: quit   Esc: back".into()],
+            vec![app.quit_note(), "Enter: quit   Esc: back".into()],
         ),
         Mode::Message(msg) => ("Message", vec![msg.clone(), "Press any key to close".into()]),
     };

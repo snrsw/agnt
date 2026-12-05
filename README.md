@@ -38,14 +38,12 @@ The prompt at the bottom is always live: type a task and press `Enter` to start 
 | `S-Tab` | Switch to your shell and back |
 | `Ctrl+T` | Cycle view: status, repository, workflow |
 | `Ctrl+F` | Search |
-| `Ctrl+O` | Show stopped sessions and saved history |
-| `Ctrl+Y` | Show hidden rows |
+| `Ctrl+O` | Show everything folded away: stopped sessions, saved history, hidden rows |
 | `Ctrl+R` | Refresh |
-| `Ctrl+X` | Hide or restore the selected row |
-| `Delete` / `Backspace` on an empty prompt | Delete the selected session for good, stopping it first if it runs (Enter confirms) |
-| `Ctrl+G` | Change its classification |
-| `Ctrl+L` | Link a PR or issue URL |
+| `Ctrl+X` | Act on the selected row: `h` hide/restore, `d` delete for good, `c` classify, `l` link a PR or issue URL |
 | `Ctrl+C` | Quit |
+
+In every dialog, `Enter` confirms and `Esc` backs out.
 
 ### Coming back from a session
 
