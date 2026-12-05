@@ -28,3 +28,4 @@ tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sync", "time"] }
 unicode-width = "0.2"
+pulldown-cmark = { version = "0.13.6", default-features = false }

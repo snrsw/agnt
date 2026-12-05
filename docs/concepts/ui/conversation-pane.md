@@ -9,6 +9,9 @@ sources:
   - id: transcript-rs
     resource: https://github.com/snrsw/agnt/blob/main/src/transcript.rs
     title: src/transcript.rs
+  - id: markdown-rs
+    resource: https://github.com/snrsw/agnt/blob/main/src/ui/markdown.rs
+    title: src/ui/markdown.rs
   - id: adr-0001
     resource: https://github.com/snrsw/agnt/blob/main/docs/adr/0001-architecture.md
     title: "ADR-0001, D7"
@@ -17,6 +20,15 @@ sources:
 # What it shows
 
 Beside the list, the pane shows the last 40 user and assistant turns of the selected [session](/model/session.md). It is read-only; to reply, [attach or resume](/operations/attach-and-resume.md).
+
+# How a turn is drawn
+
+Each turn is rendered as markdown, not shown as raw text.[^markdown-rs]
+
+* Bold, italic, strikethrough and inline code are styled, and their markers are hidden.
+* Headings are bold, lists get `•` or numbers, quotes get a `│` bar, and code blocks are indented.
+* A line break in the source is kept, so plain text keeps the lines it was written with.
+* Tables are laid out in columns that fit the pane. A column too wide to fit is cut with `…`.
 
 # Where the text comes from
 
@@ -36,4 +48,5 @@ A session that moved into a worktree keeps its file under another project direct
 * Reading is done in the background; reading a whole conversation is limited to this pane, never the list.[^adr-0001]
 
 [^transcript-rs]: src/transcript.rs
+[^markdown-rs]: src/ui/markdown.rs
 [^adr-0001]: ADR-0001, D7
