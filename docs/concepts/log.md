@@ -1,6 +1,7 @@
 # Update Log
 
 ## 2026-12-06
+* **Update**: [Conversation pane](/ui/conversation-pane.md) now renders each turn as markdown: emphasis, headings, lists, quotes and code are styled, and tables are laid out in columns cut to fit the pane.
 * **Update**: [Prompt](/ui/prompt.md) now says Shift+Enter breaks the line in a task (Alt+Enter and Ctrl+J where the terminal cannot report Shift+Enter), and that agnt turns on the kitty keyboard protocol for it.
 
 ## 2026-12-05
