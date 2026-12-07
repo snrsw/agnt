@@ -1016,7 +1016,7 @@ fn draw_dialog(frame: &mut Frame, area: Rect, app: &App) {
                 "ctrl+f          search".into(),
                 "ctrl+o          show everything folded away: stopped, history, hidden".into(),
                 "ctrl+r          refresh".into(),
-                "ctrl+x          act on the selected row: hide, delete, classify, link".into(),
+                "delete          delete the selected session, when the prompt is empty (asks first)".into(),
                 "".into(),
                 "in a dialog     enter confirms, esc backs out".into(),
                 "ctrl+u / ctrl+w clear the prompt / delete a word".into(),
@@ -1027,26 +1027,6 @@ fn draw_dialog(frame: &mut Frame, area: Rect, app: &App) {
                 "any key closes this".into(),
             ],
         ),
-        Mode::LinkInput { key, buffer } => (
-            "Register a PR / issue URL",
-            vec![
-                format!("target: {}", key.qualified()),
-                "Enter register / Esc back".into(),
-                format!("> {buffer}▏"),
-            ],
-        ),
-        Mode::HideDialog { key, live } => {
-            let mut lines = vec![
-                format!("target: {}", key.qualified()),
-                "Hides the row from this list. History stays in the tool; nothing is deleted.".into(),
-            ];
-            if *live {
-                lines.push("It is running.  Enter: hide, keep it running   s: stop first, then hide   Esc: back".into());
-            } else {
-                lines.push("Enter: hide   Esc: back".into());
-            }
-            ("Hide", lines)
-        }
         Mode::DeleteDialog { key, live } => {
             let mut lines = vec![
                 format!("target: {}", key.qualified()),
@@ -1066,26 +1046,6 @@ fn draw_dialog(frame: &mut Frame, area: Rect, app: &App) {
                     .into(),
             ],
         ),
-        Mode::RowMenu { key } => {
-            let (hide, class) = match app.view_of(key) {
-                Some(v) => (
-                    if v.is_hidden() { "restore" } else { "hide" },
-                    v.meta.workflow.label(),
-                ),
-                None => ("hide", "-"),
-            };
-            (
-                "Session",
-                vec![
-                    format!("target: {}", key.qualified()),
-                    format!("h  {hide}"),
-                    "d  delete for good (asks first)".into(),
-                    format!("c  classify: {class}  (press again for the next)"),
-                    "l  link a PR or issue URL".into(),
-                    "Esc: back".into(),
-                ],
-            )
-        }
         Mode::QuitConfirm => (
             "Leave the list",
             vec![app.quit_note(), "Enter: quit   Esc: back".into()],
@@ -1771,20 +1731,6 @@ mod tests {
         );
         let out = render(&app, 120, 24);
         assert!(has(&out, "Unknown (Working)"), "{out}");
-    }
-
-    #[test]
-    fn hide_dialog_offers_stop_for_a_running_session() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = app_with(&dir, vec![session("a", "x", RuntimeState::Running)]);
-        app.mode = Mode::HideDialog {
-            key: SessionKey::new(Provider::Claude, "a"),
-            live: true,
-        };
-        let out = render(&app, 100, 24);
-        assert!(has(&out, "Hide"), "{out}");
-        assert!(has(&out, "History stays in the tool"), "{out}");
-        assert!(has(&out, "stop first, then hide"), "{out}");
     }
 
     /// Each provider has a mark on the title line, so a Claude session and a
