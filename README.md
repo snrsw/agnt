@@ -41,7 +41,7 @@ The prompt at the bottom is always live: type a task and press `Enter` to start 
 | `Ctrl+O` | Show everything folded away: stopped sessions, saved history, hidden rows |
 | `Ctrl+R` | Refresh |
 | `Ctrl+X` | Act on the selected row: `h` hide/restore, `d` delete for good, `c` classify, `l` link a PR or issue URL |
-| `Ctrl+C` | Quit |
+| `Ctrl+C` | Clear the prompt; quit when it is empty |
 
 In every dialog, `Enter` confirms and `Esc` backs out.
 

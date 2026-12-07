@@ -479,6 +479,20 @@ impl PtyShell {
         }
     }
 
+    /// Paste text into the shell the way a terminal would: line breaks as
+    /// carriage returns, and wrapped in bracketed-paste markers when the
+    /// shell has asked for them, so it inserts the text rather than running
+    /// each line as it arrives.
+    pub fn paste(&mut self, text: &str) {
+        let bracketed = self
+            .parser
+            .lock()
+            .map(|p| p.screen().bracketed_paste())
+            .unwrap_or(false);
+        let bytes = paste_bytes(text, bracketed);
+        self.send(&bytes);
+    }
+
     /// Where the shell is now, read from the operating system rather than
     /// asked of the shell.
     ///
@@ -522,6 +536,21 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn process_cwd(_pid: u32) -> Option<PathBuf> {
     None
+}
+
+/// The bytes a terminal sends for pasted text. Terminals send line breaks
+/// as carriage returns, the key a shell reads as Enter.
+pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    let body = text.replace("\r\n", "\r").replace('\n', "\r");
+    let mut bytes = Vec::with_capacity(body.len() + 12);
+    if bracketed {
+        bytes.extend_from_slice(b"\x1b[200~");
+    }
+    bytes.extend_from_slice(body.as_bytes());
+    if bracketed {
+        bytes.extend_from_slice(b"\x1b[201~");
+    }
+    bytes
 }
 
 /// Turn a key the list received into the bytes a terminal would have sent.
@@ -639,6 +668,12 @@ mod tests {
         // The whole point of the pty: completion is the shell's, so Tab has
         // to arrive as Tab rather than being read by the list.
         assert_eq!(encode_key(key(KeyCode::Tab)), Some(b"\t".to_vec()));
+    }
+
+    #[test]
+    fn pasted_text_reaches_the_shell_as_a_terminal_sends_it() {
+        assert_eq!(paste_bytes("a\nb\r\nc", false), b"a\rb\rc".to_vec());
+        assert_eq!(paste_bytes("ls\n", true), b"\x1b[200~ls\r\x1b[201~".to_vec());
     }
 
     #[test]

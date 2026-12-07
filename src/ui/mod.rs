@@ -990,7 +990,7 @@ fn draw_dialog(frame: &mut Frame, area: Rect, app: &App) {
                 "".into(),
                 "in a dialog     enter confirms, esc backs out".into(),
                 "ctrl+u / ctrl+w clear the prompt / delete a word".into(),
-                "ctrl+c          quit. Sessions keep running; see docs/design.md §7".into(),
+                "ctrl+c          clear the prompt, or quit when it is empty".into(),
                 "".into(),
                 "◆ Claude   ▲ Codex      ● needs you   * working   ○ idle   · stopped   ? unconfirmed".into(),
                 "".into(),
