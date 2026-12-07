@@ -38,13 +38,14 @@ sources:
 | `Ctrl+W` / `Ctrl+U` | Delete the word before the caret / clear the prompt |
 | `Ctrl+C` | Clear the prompt; on an empty prompt, quit agnt[^app-rs] |
 | Paste | Insert the pasted text at the caret, line breaks included; a paste never starts a session[^terminal-rs] |
+| Click a row / mouse wheel | Select that session / move the selection up or down[^app-rs] |
 | `?` on an empty prompt | List every key |
 
 `↑` `↓` stay with the session list, so the caret moves only horizontally.[^readme] `Backspace` and `Delete` only edit text; deleting a session goes through `Ctrl+X` (see [Hide and delete](/operations/hide-and-delete.md)).
 
 Telling Shift+Enter from Enter needs the kitty keyboard protocol, which agnt turns on when the terminal supports it and turns off before handing the terminal to an agent's CLI. Where the terminal cannot report it, `Alt+Enter` and `Ctrl+J` break the line instead.[^terminal-rs]
 
-agnt also turns on bracketed paste, so a paste arrives as one piece of text rather than as keystrokes. In search and link fields a paste is joined into one line.[^terminal-rs]
+agnt also turns on bracketed paste, so a paste arrives as one piece of text rather than as keystrokes. In search and link fields a paste is joined into one line.[^terminal-rs] It turns on mouse capture too, for clicking rows; to select text on screen, hold `Shift` (`Option` in iTerm2 and Terminal.app) while dragging.[^terminal-rs]
 
 # Shell mode
 

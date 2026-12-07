@@ -1,6 +1,7 @@
 # Update Log
 
 ## 2026-12-07
+* **Update**: [Prompt](/ui/prompt.md) now says a click on a row selects that session and the mouse wheel moves the selection.
 * **Update**: [Prompt](/ui/prompt.md) now says `Ctrl+C` clears the prompt and quits only when it is empty (in shell mode it goes to the shell), and that a paste is inserted whole instead of being read as keys.
 
 ## 2026-12-06

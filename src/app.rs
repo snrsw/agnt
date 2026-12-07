@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -298,6 +300,13 @@ pub enum ListRow {
     Session(Box<SessionView>),
 }
 
+/// The screen cells one session row occupies in the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowHit {
+    pub area: ratatui::layout::Rect,
+    pub key: SessionKey,
+}
+
 pub struct App {
     sessions: BTreeMap<SessionKey, Session>,
     metas: BTreeMap<SessionKey, SessionMeta>,
@@ -343,6 +352,10 @@ pub struct App {
     last_cwd_poll: Option<std::time::Instant>,
     /// The embedded shell, once shell mode has been opened.
     pub pty: Option<PtyShell>,
+    /// Where each session row was drawn last frame, so a click can be
+    /// mapped back to the session under it. Written by the draw, which only
+    /// borrows the app, hence the cell.
+    pub list_hits: std::cell::RefCell<Vec<RowHit>>,
     /// Why the shell could not be started, if it could not.
     pub notice: Option<String>,
     store: MetadataStore,
@@ -393,6 +406,7 @@ impl App {
             shell_cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             pty: None,
             last_cwd_poll: None,
+            list_hits: Default::default(),
             notice: None,
             store,
             cache,
@@ -996,7 +1010,39 @@ impl App {
                 self.handle_paste(&text);
                 Vec::new()
             }
+            Event::Mouse(mouse) => {
+                self.handle_mouse(mouse);
+                Vec::new()
+            }
             _ => Vec::new(),
+        }
+    }
+
+    /// A click selects the session under it; the wheel moves the selection.
+    /// Only while the list is in front: a dialog keeps the mouse off the
+    /// rows behind it.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if self.mode != Mode::Normal {
+            return;
+        }
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let hit = self
+                    .list_hits
+                    .borrow()
+                    .iter()
+                    .find(|h| {
+                        h.area
+                            .contains(ratatui::layout::Position::new(mouse.column, mouse.row))
+                    })
+                    .map(|h| h.key.clone());
+                if let Some(key) = hit {
+                    self.selected = Some(key);
+                }
+            }
+            MouseEventKind::ScrollDown => self.move_selection(1),
+            MouseEventKind::ScrollUp => self.move_selection(-1),
+            _ => {}
         }
     }
 
