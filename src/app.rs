@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -155,6 +157,15 @@ impl NewSession {
         self.set_cursor(at + c.len_utf8());
     }
 
+    /// Insert a run of text at the caret, as a paste does. Line breaks of
+    /// any convention become `\n`, the prompt's own.
+    pub fn insert_str(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let at = self.cursor();
+        self.buffer.insert_str(at, &text);
+        self.set_cursor(at + text.len());
+    }
+
     /// Delete the character before the caret.
     pub fn backspace(&mut self) {
         let at = self.cursor();
@@ -289,6 +300,13 @@ pub enum ListRow {
     Session(Box<SessionView>),
 }
 
+/// The screen cells one session row occupies in the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowHit {
+    pub area: ratatui::layout::Rect,
+    pub key: SessionKey,
+}
+
 pub struct App {
     sessions: BTreeMap<SessionKey, Session>,
     metas: BTreeMap<SessionKey, SessionMeta>,
@@ -334,6 +352,10 @@ pub struct App {
     last_cwd_poll: Option<std::time::Instant>,
     /// The embedded shell, once shell mode has been opened.
     pub pty: Option<PtyShell>,
+    /// Where each session row was drawn last frame, so a click can be
+    /// mapped back to the session under it. Written by the draw, which only
+    /// borrows the app, hence the cell.
+    pub list_hits: std::cell::RefCell<Vec<RowHit>>,
     /// Why the shell could not be started, if it could not.
     pub notice: Option<String>,
     store: MetadataStore,
@@ -384,6 +406,7 @@ impl App {
             shell_cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             pty: None,
             last_cwd_poll: None,
+            list_hits: Default::default(),
             notice: None,
             store,
             cache,
@@ -983,15 +1006,73 @@ impl App {
     pub fn handle_event(&mut self, event: Event) -> Vec<Effect> {
         match event {
             Event::Key(key) if key.kind == KeyEventKind::Press => self.handle_key(key),
+            Event::Paste(text) => {
+                self.handle_paste(&text);
+                Vec::new()
+            }
+            Event::Mouse(mouse) => {
+                self.handle_mouse(mouse);
+                Vec::new()
+            }
             _ => Vec::new(),
+        }
+    }
+
+    /// A click selects the session under it; the wheel moves the selection.
+    /// Only while the list is in front: a dialog keeps the mouse off the
+    /// rows behind it.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if self.mode != Mode::Normal {
+            return;
+        }
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let hit = self
+                    .list_hits
+                    .borrow()
+                    .iter()
+                    .find(|h| {
+                        h.area
+                            .contains(ratatui::layout::Position::new(mouse.column, mouse.row))
+                    })
+                    .map(|h| h.key.clone());
+                if let Some(key) = hit {
+                    self.selected = Some(key);
+                }
+            }
+            MouseEventKind::ScrollDown => self.move_selection(1),
+            MouseEventKind::ScrollUp => self.move_selection(-1),
+            _ => {}
+        }
+    }
+
+    /// Pasted text goes, whole, wherever typing would have gone. It is never
+    /// read as keys, so a line break in it does not start a session.
+    pub fn handle_paste(&mut self, text: &str) {
+        // Fields that hold one line take the paste as one line.
+        let one_line = || text.split(['\r', '\n']).collect::<Vec<_>>().join(" ");
+        match &mut self.mode {
+            Mode::Normal => match self.input_mode {
+                InputMode::Shell => {
+                    if let Some(pty) = self.pty.as_mut() {
+                        pty.paste(text);
+                    }
+                }
+                InputMode::Task => self.draft.insert_str(text),
+            },
+            Mode::Search => {
+                self.query.push_str(&one_line());
+                self.ensure_selection();
+            }
+            Mode::LinkInput { buffer, .. } => buffer.push_str(one_line().trim()),
+            _ => {}
         }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
-            self.should_quit = true;
-            return vec![Effect::Quit];
+            return self.interrupt();
         }
         let mode = self.mode.clone();
         match mode {
@@ -1113,6 +1194,36 @@ impl App {
                 Vec::new()
             }
         }
+    }
+
+    /// Ctrl+C. Like a shell's, it throws away what is being typed first, and
+    /// only quits when there is nothing left to throw away. In shell mode it
+    /// belongs to the shell, which is the only way to stop a command there.
+    fn interrupt(&mut self) -> Vec<Effect> {
+        match &mut self.mode {
+            Mode::Normal if self.input_mode == InputMode::Shell && self.pty.is_some() => {
+                if let Some(pty) = self.pty.as_mut() {
+                    pty.send(&[3]);
+                }
+                return Vec::new();
+            }
+            Mode::Normal if !self.draft.buffer.is_empty() => {
+                self.draft.clear();
+                return Vec::new();
+            }
+            Mode::Search if !self.query.is_empty() => {
+                self.query.clear();
+                self.ensure_selection();
+                return Vec::new();
+            }
+            Mode::LinkInput { .. } => {
+                self.mode = Mode::Normal;
+                return Vec::new();
+            }
+            _ => {}
+        }
+        self.should_quit = true;
+        vec![Effect::Quit]
     }
 
     /// Keys while the list is in front.
@@ -2622,6 +2733,46 @@ mod tests {
         assert_eq!(app.draft.buffer, "fix the flaky ");
         app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         assert!(app.draft.buffer.is_empty());
+    }
+
+    /// Ctrl+C clears what is typed before it quits.
+    #[test]
+    fn ctrl_c_clears_the_prompt_before_quitting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![]);
+        for c in "half a task".chars() {
+            app.handle_key(key(c));
+        }
+        assert!(app.handle_key(ctrl('c')).is_empty());
+        assert!(app.draft.buffer.is_empty());
+        assert!(!app.should_quit);
+        assert!(matches!(app.handle_key(ctrl('c')).as_slice(), [Effect::Quit]));
+
+        let mut app = app_with(&dir, vec![]);
+        app.handle_key(ctrl('f'));
+        app.handle_key(key('x'));
+        app.handle_key(ctrl('c'));
+        assert!(app.query.is_empty());
+        assert!(!app.should_quit);
+    }
+
+    /// A paste lands in the prompt whole; its line breaks do not start a session.
+    #[test]
+    fn a_paste_goes_into_the_prompt_without_submitting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![]);
+        app.handle_key(key('>'));
+        let big = "line one\r\nline two\n".repeat(5000);
+        let effects = app.handle_event(Event::Paste(big.clone()));
+        assert!(effects.is_empty());
+        assert_eq!(app.draft.buffer, format!(">{}", big.replace("\r\n", "\n")));
+        // The caret is after the paste, so typing continues from there.
+        app.handle_key(key('!'));
+        assert!(app.draft.buffer.ends_with("two\n!"));
+
+        app.handle_key(ctrl('f'));
+        app.handle_event(Event::Paste("a\nb".into()));
+        assert_eq!(app.query, "a b");
     }
 
     /// Left and Right move the caret, and typing and deleting happen there.

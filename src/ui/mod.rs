@@ -9,7 +9,7 @@ use unicode_width::UnicodeWidthStr;
 
 use chrono::{DateTime, Utc};
 
-use crate::app::{App, GroupHeader, InputMode, ListRow, Mode};
+use crate::app::{App, GroupHeader, InputMode, ListRow, Mode, RowHit};
 use crate::transcript::Role;
 use std::collections::BTreeMap;
 
@@ -761,6 +761,7 @@ fn rule_to(width: usize, used: usize) -> Span<'static> {
 
 fn draw_table(frame: &mut Frame, area: Rect, app: &App) {
     let rows = app.rows();
+    app.list_hits.borrow_mut().clear();
     if rows.is_empty() {
         let msg = if app.session_count() == 0 {
             "No sessions. Press r to refresh, n to start one. Provider status is on the line below."
@@ -846,9 +847,38 @@ fn draw_table(frame: &mut Frame, area: Rect, app: &App) {
         })
         .collect();
 
+    // Where each item lands. The scroll is worked out here rather than left
+    // to the widget, so the rows a click can land on are known: the list
+    // starts at the top and scrolls only as far as it takes to show the
+    // selected item at the bottom, which is what the widget would do itself.
+    let heights: Vec<u16> = items.iter().map(|i| i.height() as u16).collect();
+    let mut offset = 0;
+    if let Some(sel) = selected_index {
+        let mut used: u16 = heights[..=sel].iter().sum();
+        while used > area.height && offset < sel {
+            used -= heights[offset];
+            offset += 1;
+        }
+    }
+    let mut hits = app.list_hits.borrow_mut();
+    let mut y = area.y;
+    for (row, &h) in rows.iter().zip(&heights).skip(offset) {
+        if y >= area.bottom() {
+            break;
+        }
+        if let ListRow::Session(v) = row {
+            let h = h.min(area.bottom() - y);
+            hits.push(RowHit {
+                area: Rect::new(area.x, y, area.width, h),
+                key: v.key().clone(),
+            });
+        }
+        y = y.saturating_add(h);
+    }
+
     // Selection is drawn by the gutter above; the widget only scrolls to it.
     let list = List::new(items).highlight_symbol("");
-    let mut state = ListState::default();
+    let mut state = ListState::default().with_offset(offset);
     state.select(selected_index);
     frame.render_stateful_widget(list, area, &mut state);
 }
@@ -990,7 +1020,7 @@ fn draw_dialog(frame: &mut Frame, area: Rect, app: &App) {
                 "".into(),
                 "in a dialog     enter confirms, esc backs out".into(),
                 "ctrl+u / ctrl+w clear the prompt / delete a word".into(),
-                "ctrl+c          quit. Sessions keep running; see docs/design.md §7".into(),
+                "ctrl+c          clear the prompt, or quit when it is empty".into(),
                 "".into(),
                 "◆ Claude   ▲ Codex      ● needs you   * working   ○ idle   · stopped   ? unconfirmed".into(),
                 "".into(),
@@ -1785,6 +1815,61 @@ mod tests {
         let out = render(&app, 120, 24);
         assert!(has(&out, "◆ Claude"), "{out}");
         assert!(has(&out, "▲ Codex"), "{out}");
+    }
+
+    /// A click on a row selects that session, also once the list has
+    /// scrolled to keep the selection in view.
+    #[test]
+    fn a_click_selects_the_row_under_it() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let dir = tempfile::tempdir().unwrap();
+        let titles: Vec<String> = (0..12).map(|i| format!("Task number {i:02}")).collect();
+        let mut app = app_with(
+            &dir,
+            titles
+                .iter()
+                .enumerate()
+                .map(|(i, t)| session(&format!("s{i:02}"), t, RuntimeState::Idle))
+                .collect(),
+        );
+        let click = |app: &mut App, out: &str, title: &str| {
+            let row = out.lines().position(|l| l.contains(title)).unwrap() as u16;
+            app.handle_event(crossterm::event::Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 5,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }));
+        };
+        let selected_title = |app: &App| app.selected_view().unwrap().title().0;
+
+        let out = render(&app, 100, 24);
+        let second = titles
+            .iter()
+            .find(|t| has(&out, t) && Some(*t) != Some(&selected_title(&app)))
+            .unwrap();
+        click(&mut app, &out, second);
+        assert_eq!(&selected_title(&app), second);
+
+        // Scroll to the far end, then click a row the scroll brought in.
+        for _ in 0..30 {
+            app.handle_event(crossterm::event::Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }));
+            let _ = render(&app, 100, 24);
+        }
+        let out = render(&app, 100, 24);
+        let current = selected_title(&app);
+        let other = titles
+            .iter()
+            .rev()
+            .find(|t| has(&out, t) && **t != current)
+            .unwrap();
+        click(&mut app, &out, other);
+        assert_eq!(&selected_title(&app), other);
     }
 
     /// Every row keeps its place as the cursor moves. Only the cursor moves.

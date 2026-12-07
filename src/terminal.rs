@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use crossterm::event::{
-    self, Event, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -57,7 +58,13 @@ pub fn restore() -> io::Result<()> {
         execute!(io::stdout(), PopKeyboardEnhancementFlags)?;
     }
     disable_raw_mode()?;
-    execute!(io::stdout(), LeaveAlternateScreen, cursor::Show)
+    execute!(
+        io::stdout(),
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        LeaveAlternateScreen,
+        cursor::Show
+    )
 }
 
 fn install_panic_hook() {
@@ -80,7 +87,16 @@ impl TerminalGuard {
     pub fn enter() -> io::Result<Self> {
         install_panic_hook();
         enable_raw_mode()?;
-        execute!(io::stdout(), EnterAlternateScreen)?;
+        // Bracketed paste makes a paste one event instead of a keystroke per
+        // character: a large paste no longer redraws the list thousands of
+        // times, and its line breaks no longer arrive as Enter. Mouse capture
+        // lets a click select a session.
+        execute!(
+            io::stdout(),
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            EnableMouseCapture
+        )?;
         enhance_keyboard()?;
         let terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
         Ok(Self {
@@ -106,7 +122,12 @@ impl TerminalGuard {
     pub fn reacquire(&mut self) -> io::Result<()> {
         if !self.active {
             enable_raw_mode()?;
-            execute!(io::stdout(), EnterAlternateScreen)?;
+            execute!(
+                io::stdout(),
+                EnterAlternateScreen,
+                EnableBracketedPaste,
+                EnableMouseCapture
+            )?;
             enhance_keyboard()?;
             self.active = true;
         }

@@ -31,7 +31,8 @@ The prompt at the bottom is always live: type a task and press `Enter` to start 
 | type, `Enter` | Start a session with the typed task |
 | `Shift+Enter` | New line in the task (`Alt+Enter` or `Ctrl+J` on terminals that can't report Shift+Enter) |
 | `Enter` on an empty prompt | Attach to the selected session |
-| `↑` `↓` | Move |
+| `↑` `↓`, mouse wheel | Move |
+| Click | Select the session under the pointer |
 | `←` `→`, `Home` / `End` (`Ctrl+A` / `Ctrl+E`) | Move the caret in the prompt |
 | `Ctrl+W` / `Ctrl+U` | Delete the word before the caret / clear the prompt |
 | `Tab` | Switch the agent (Claude / Codex) |
@@ -41,7 +42,7 @@ The prompt at the bottom is always live: type a task and press `Enter` to start 
 | `Ctrl+O` | Show everything folded away: stopped sessions, saved history, hidden rows |
 | `Ctrl+R` | Refresh |
 | `Ctrl+X` | Act on the selected row: `h` hide/restore, `d` delete for good, `c` classify, `l` link a PR or issue URL |
-| `Ctrl+C` | Quit |
+| `Ctrl+C` | Clear the prompt; quit when it is empty |
 
 In every dialog, `Enter` confirms and `Esc` backs out.
 
