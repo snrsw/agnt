@@ -20,7 +20,7 @@ sources:
 | `unclassified` | Unclassified (default) | 2 |
 | `done` | Done | 3 |
 
-`Ctrl+X` `c` cycles a session through Unclassified → In progress → Review → Done → Unclassified. The row menu stays open, so pressing `c` again steps on to the next value. The Workflow [view](/ui/views.md) groups by this value.
+The values run Unclassified → In progress → Review → Done. As of 2026-12-07 neither the list nor the CLI has a way to set it; it changes only when `metadata.json` is edited. The Workflow [view](/ui/views.md) groups by this value.
 
 # Only the user moves it
 

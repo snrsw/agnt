@@ -25,7 +25,7 @@ sources:
 
 # Task mode
 
-**The prompt is always live: there is no mode to enter before typing.**[^readme] Actions on the list use Ctrl chords, so typing never triggers one. Everything that acts on one session (hide, delete, classify, link) sits behind `Ctrl+X`, which opens a menu on the selected row. Every dialog confirms with Enter and backs out with Esc.
+**The prompt is always live: there is no mode to enter before typing.**[^readme] Actions on the list use Ctrl chords, so typing never triggers one. Deleting the selected session is `Delete` on an empty prompt. Every dialog confirms with Enter and backs out with Esc.
 
 | Input | Result |
 |---|---|
@@ -35,13 +35,14 @@ sources:
 | `Tab` | Switch the agent between Claude and Codex |
 | `←` `→`, `Home` / `End` (`Ctrl+A` / `Ctrl+E`) | Move the caret within the text; typing and deleting happen at the caret |
 | `Backspace` / `Delete` with text | Delete the character before / under the caret |
+| `Delete` or `Backspace` on an empty prompt, then Enter | [Delete](/operations/hide-and-delete.md) the selected session |
 | `Ctrl+W` / `Ctrl+U` | Delete the word before the caret / clear the prompt |
 | `Ctrl+C` | Clear the prompt; on an empty prompt, quit agnt[^app-rs] |
 | Paste | Insert the pasted text at the caret, line breaks included; a paste never starts a session[^terminal-rs] |
 | Click a row / mouse wheel | Select that session / move the selection up or down[^app-rs] |
 | `?` on an empty prompt | List every key |
 
-`↑` `↓` stay with the session list, so the caret moves only horizontally.[^readme] `Backspace` and `Delete` only edit text; deleting a session goes through `Ctrl+X` (see [Hide and delete](/operations/hide-and-delete.md)).
+`↑` `↓` stay with the session list, so the caret moves only horizontally.[^readme] `Backspace` counts as Delete because it is the key labelled "delete" on a Mac. Either one opens a dialog first, so backspacing past the last character never deletes a session by itself.[^app-rs]
 
 Telling Shift+Enter from Enter needs the kitty keyboard protocol, which agnt turns on when the terminal supports it and turns off before handing the terminal to an agent's CLI. Where the terminal cannot report it, `Alt+Enter` and `Ctrl+J` break the line instead.[^terminal-rs]
 
