@@ -15,11 +15,11 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use crate::model::{
-    Link, LinkSource, Origin, Provider, Runtime, RuntimeState, Session, SessionKey, SessionMeta, SessionView,
-    View, session::sort_views,
+    Origin, Provider, Runtime, RuntimeState, Session, SessionKey, SessionMeta, SessionView, View,
+    session::sort_views,
 };
 use crate::providers::{
-    Adapter, AdapterError, AttachPlan, Discovery, RuntimeUpdate, StartOutcome, StartRequest, StopResult,
+    Adapter, AdapterError, AttachPlan, Discovery, RuntimeUpdate, StartOutcome, StartRequest,
 };
 use crate::shell::{self, PtyShell};
 use crate::storage::{self, CacheStore, MetadataStore, Paths};
@@ -52,11 +52,6 @@ pub enum AppEvent {
         cwd: PathBuf,
         result: Result<StartOutcome, AdapterError>,
     },
-    Stopped {
-        key: SessionKey,
-        then_hide: bool,
-        result: Result<StopResult, AdapterError>,
-    },
     Deleted {
         key: SessionKey,
         result: Result<(), AdapterError>,
@@ -87,15 +82,6 @@ pub enum Mode {
     Search,
     /// The full key list, opened with `?` on an empty prompt.
     Shortcuts,
-    LinkInput {
-        key: SessionKey,
-        buffer: String,
-    },
-    /// `live` decides whether "stop first" is offered.
-    HideDialog {
-        key: SessionKey,
-        live: bool,
-    },
     /// Delete on a row: permanent, so it asks first. `live` says the
     /// session will be stopped before it is deleted.
     DeleteDialog {
@@ -104,10 +90,6 @@ pub enum Mode {
     },
     /// Enter on a row whose state does not decide attach vs. resume.
     ChooseAction {
-        key: SessionKey,
-    },
-    /// Ctrl+X on a row: every operation on one session, behind one key.
-    RowMenu {
         key: SessionKey,
     },
     QuitConfirm,
@@ -242,10 +224,6 @@ pub enum Effect {
     Refresh,
     Attach(SessionKey),
     Resume(SessionKey),
-    Stop {
-        key: SessionKey,
-        then_hide: bool,
-    },
     Delete(SessionKey),
     Start {
         provider: Provider,
@@ -625,37 +603,6 @@ impl App {
         self.selected = Some(keys[next].clone());
     }
 
-    // ----- metadata edits -------------------------------------------------
-
-    fn edit_meta(&mut self, key: &SessionKey, f: impl FnOnce(&mut SessionMeta)) -> Result<(), String> {
-        if let Some(err) = &self.metadata_error {
-            return Err(format!("cannot edit metadata: {err}"));
-        }
-        let meta = self
-            .store
-            .update(|file| {
-                let entry = file.entry(key);
-                f(entry);
-                entry.clone()
-            })
-            .map_err(|e| e.to_string())?;
-        self.metas.insert(key.clone(), meta);
-        Ok(())
-    }
-
-    pub fn hide(&mut self, key: &SessionKey) -> Result<(), String> {
-        let now = Utc::now();
-        self.edit_meta(key, |m| m.hidden_at = Some(now))?;
-        self.ensure_selection();
-        Ok(())
-    }
-
-    pub fn restore(&mut self, key: &SessionKey) -> Result<(), String> {
-        self.edit_meta(key, |m| m.hidden_at = None)?;
-        self.ensure_selection();
-        Ok(())
-    }
-
     /// The provider deleted the session: forget it, and what agnt kept about it.
     pub fn apply_deleted(&mut self, key: SessionKey, result: Result<(), AdapterError>) {
         match result {
@@ -673,19 +620,6 @@ impl App {
             Err(e) => self.mode = Mode::Message(format!("cannot delete: {e}")),
         }
         self.ensure_selection();
-    }
-
-    pub fn cycle_workflow(&mut self, key: &SessionKey) -> Result<(), String> {
-        self.edit_meta(key, |m| m.workflow = m.workflow.next())?;
-        self.ensure_selection();
-        Ok(())
-    }
-
-    pub fn add_link(&mut self, key: &SessionKey, url: &str) -> Result<Link, String> {
-        let link = Link::from_url(url, LinkSource::Manual).map_err(|e| e.to_string())?;
-        let stored = link.clone();
-        self.edit_meta(key, move |m| m.upsert_link(stored))?;
-        Ok(link)
     }
 
     // ----- provider results -----------------------------------------------
@@ -806,32 +740,6 @@ impl App {
             Ok(StartOutcome::Interactive(_)) => {}
             Err(e) => {
                 self.mode = Mode::Message(format!("{}: cannot start: {e}", provider.label()));
-            }
-        }
-        self.ensure_selection();
-    }
-
-    pub fn apply_stopped(
-        &mut self,
-        key: SessionKey,
-        then_hide: bool,
-        result: Result<StopResult, AdapterError>,
-    ) {
-        match result {
-            Ok(StopResult::Confirmed) => {
-                if let Some(s) = self.sessions.get_mut(&key) {
-                    s.runtime = Runtime::observed(RuntimeState::Stopped, "stop confirmed", Utc::now());
-                }
-                if then_hide && let Err(e) = self.hide(&key) {
-                    self.mode = Mode::Message(e);
-                }
-            }
-            Ok(StopResult::Requested { note }) => {
-                // Not confirmed: never hide silently.
-                self.mode = Mode::Message(format!("stop requested, not yet confirmed: {note}"));
-            }
-            Err(e) => {
-                self.mode = Mode::Message(format!("cannot stop: {e}"));
             }
         }
         self.ensure_selection();
@@ -1049,7 +957,7 @@ impl App {
     /// Pasted text goes, whole, wherever typing would have gone. It is never
     /// read as keys, so a line break in it does not start a session.
     pub fn handle_paste(&mut self, text: &str) {
-        // Fields that hold one line take the paste as one line.
+        // The search line holds one line, so it takes the paste as one.
         let one_line = || text.split(['\r', '\n']).collect::<Vec<_>>().join(" ");
         match &mut self.mode {
             Mode::Normal => match self.input_mode {
@@ -1064,7 +972,6 @@ impl App {
                 self.query.push_str(&one_line());
                 self.ensure_selection();
             }
-            Mode::LinkInput { buffer, .. } => buffer.push_str(one_line().trim()),
             _ => {}
         }
     }
@@ -1098,56 +1005,8 @@ impl App {
                 self.ensure_selection();
                 Vec::new()
             }
-            Mode::LinkInput {
-                key: target,
-                mut buffer,
-            } => match key.code {
-                KeyCode::Esc => {
-                    self.mode = Mode::Normal;
-                    Vec::new()
-                }
-                KeyCode::Enter => {
-                    self.mode = match self.add_link(&target, &buffer) {
-                        Ok(_) => Mode::Normal,
-                        Err(e) => Mode::Message(e),
-                    };
-                    Vec::new()
-                }
-                KeyCode::Backspace => {
-                    buffer.pop();
-                    self.mode = Mode::LinkInput { key: target, buffer };
-                    Vec::new()
-                }
-                KeyCode::Char(c) if !ctrl => {
-                    buffer.push(c);
-                    self.mode = Mode::LinkInput { key: target, buffer };
-                    Vec::new()
-                }
-                _ => Vec::new(),
-            },
             // Every dialog confirms with Enter and backs out with Esc. A second
             // choice, where there is one, is its first letter.
-            Mode::HideDialog { key: target, live } => match (key.code, live) {
-                (KeyCode::Esc, _) => {
-                    self.mode = Mode::Normal;
-                    Vec::new()
-                }
-                (KeyCode::Enter, _) => {
-                    self.mode = match self.hide(&target) {
-                        Ok(()) => Mode::Normal,
-                        Err(e) => Mode::Message(e),
-                    };
-                    Vec::new()
-                }
-                (KeyCode::Char('s'), true) => {
-                    self.mode = Mode::Normal;
-                    vec![Effect::Stop {
-                        key: target,
-                        then_hide: true,
-                    }]
-                }
-                _ => Vec::new(),
-            },
             Mode::DeleteDialog { key: target, .. } => match key.code {
                 KeyCode::Enter => {
                     self.mode = Mode::Normal;
@@ -1174,10 +1033,6 @@ impl App {
                 }
                 _ => Vec::new(),
             },
-            Mode::RowMenu { key: target } => {
-                self.handle_row_menu(target, key.code);
-                Vec::new()
-            }
             Mode::QuitConfirm => match key.code {
                 KeyCode::Enter => {
                     self.should_quit = true;
@@ -1214,10 +1069,6 @@ impl App {
             Mode::Search if !self.query.is_empty() => {
                 self.query.clear();
                 self.ensure_selection();
-                return Vec::new();
-            }
-            Mode::LinkInput { .. } => {
-                self.mode = Mode::Normal;
                 return Vec::new();
             }
             _ => {}
@@ -1299,6 +1150,17 @@ impl App {
             // the horizontal keys move the caret.
             KeyCode::Backspace if !self.draft.buffer.is_empty() => self.draft.backspace(),
             KeyCode::Delete if !self.draft.buffer.is_empty() => self.draft.delete(),
+            // With nothing to edit, Delete acts on the selected row. Backspace
+            // too: it is the key labelled "delete" on a Mac. Deleting is
+            // permanent, so it only opens a dialog that Enter confirms.
+            KeyCode::Delete | KeyCode::Backspace => {
+                if let Some(v) = self.selected_view() {
+                    self.mode = Mode::DeleteDialog {
+                        key: v.key().clone(),
+                        live: v.state().is_live(),
+                    };
+                }
+            }
             KeyCode::Left => self.draft.left(),
             KeyCode::Right => self.draft.right(),
             KeyCode::Home => self.draft.home(),
@@ -1324,11 +1186,6 @@ impl App {
                 self.show_hidden = on;
                 self.ensure_selection();
             }
-            KeyCode::Char('x') if ctrl => {
-                if let Some(k) = self.selected.clone() {
-                    self.mode = Mode::RowMenu { key: k };
-                }
-            }
 
             // `?` is a shortcut only when it would otherwise start a sentence.
             KeyCode::Char('?') if self.draft.buffer.is_empty() => self.mode = Mode::Shortcuts,
@@ -1336,39 +1193,6 @@ impl App {
             _ => {}
         }
         Vec::new()
-    }
-
-    /// A letter in the row menu. Classifying keeps the menu open, so the
-    /// next press steps on to the next class; other keys are ignored.
-    fn handle_row_menu(&mut self, target: SessionKey, code: KeyCode) {
-        self.mode = Mode::Normal;
-        let Some(v) = self.view_of(&target) else {
-            return;
-        };
-        let live = v.state().is_live();
-        match code {
-            KeyCode::Char('h') if v.is_hidden() => {
-                if let Err(e) = self.restore(&target) {
-                    self.mode = Mode::Message(e);
-                }
-            }
-            KeyCode::Char('h') => self.mode = Mode::HideDialog { key: target, live },
-            KeyCode::Char('d') => self.mode = Mode::DeleteDialog { key: target, live },
-            KeyCode::Char('c') => {
-                self.mode = match self.cycle_workflow(&target) {
-                    Ok(()) => Mode::RowMenu { key: target },
-                    Err(e) => Mode::Message(e),
-                };
-            }
-            KeyCode::Char('l') => {
-                self.mode = Mode::LinkInput {
-                    key: target,
-                    buffer: String::new(),
-                }
-            }
-            KeyCode::Esc => {}
-            _ => self.mode = Mode::RowMenu { key: target },
-        }
     }
 
     /// Enter on a row: attach when it is running, resume when it has stopped,
@@ -1471,11 +1295,6 @@ impl App {
                 cwd,
                 result,
             } => self.apply_started(provider, cwd, result),
-            AppEvent::Stopped {
-                key,
-                then_hide,
-                result,
-            } => self.apply_stopped(key, then_hide, result),
             AppEvent::Deleted { key, result } => self.apply_deleted(key, result),
             // The shell drew; the next frame picks the screen up.
             AppEvent::ShellDrew => {}
@@ -1714,16 +1533,6 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
                         Err(e) => app.mode = Mode::Message(e.to_string()),
                     }
                 }
-                Effect::Stop { key, then_hide } => {
-                    spawn_adapter_call(&adapters, key.provider, &ev_tx, |a| async move {
-                        let result = a.stop(&key).await;
-                        AppEvent::Stopped {
-                            key,
-                            then_hide,
-                            result,
-                        }
-                    });
-                }
                 Effect::Delete(key) => {
                     spawn_adapter_call(&adapters, key.provider, &ev_tx, |a| async move {
                         let result = a.delete(&key).await;
@@ -1777,7 +1586,7 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Operation, View, WorkflowState};
+    use crate::model::View;
 
     fn key(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
@@ -1827,9 +1636,13 @@ mod tests {
     #[test]
     fn hidden_row_stays_hidden_after_rediscovery() {
         let dir = tempfile::tempdir().unwrap();
-        let mut app = app_with(&dir, vec![session(Provider::Codex, "a", RuntimeState::Idle)]);
+        let app = app_with(&dir, vec![session(Provider::Codex, "a", RuntimeState::Idle)]);
         let k = SessionKey::new(Provider::Codex, "a");
-        app.hide(&k).unwrap();
+        // Hidden from the command line, as `agnt hide` does.
+        app.store
+            .update(|m| m.entry(&k).hidden_at = Some(Utc::now()))
+            .unwrap();
+        let mut app = App::load(&Paths::at(dir.path()));
         assert!(app.session_keys_in_order().is_empty());
         app.apply_discovery(
             Provider::Codex,
@@ -1840,9 +1653,6 @@ mod tests {
         );
         assert!(app.session_keys_in_order().is_empty());
         app.show_hidden = true;
-        assert_eq!(app.session_keys_in_order(), vec![k.clone()]);
-        app.restore(&k).unwrap();
-        app.show_hidden = false;
         assert_eq!(app.session_keys_in_order(), vec![k]);
     }
 
@@ -1924,100 +1734,16 @@ mod tests {
     }
 
     #[test]
-    fn workflow_cycles_and_persists() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = app_with(&dir, vec![session(Provider::Claude, "a", RuntimeState::Idle)]);
-        app.handle_key(ctrl('x'));
-        app.handle_key(key('c'));
-        assert_eq!(app.selected_view().unwrap().workflow(), WorkflowState::InProgress);
-        // The menu stays open, so `c` again steps on.
-        assert!(matches!(app.mode, Mode::RowMenu { .. }));
-        app.handle_key(key('c'));
-        assert_eq!(app.selected_view().unwrap().workflow(), WorkflowState::Review);
-        app.handle_key(code(KeyCode::Esc));
-        assert_eq!(app.mode, Mode::Normal);
-        let reloaded = App::load(&Paths::at(dir.path()));
-        assert_eq!(
-            reloaded.selected_view().unwrap().workflow(),
-            WorkflowState::Review
-        );
-    }
-
-    /// Ctrl+X opens the row menu; each letter leads to its operation.
-    #[test]
-    fn row_menu_leads_to_each_operation() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = app_with(&dir, vec![session(Provider::Claude, "a", RuntimeState::Idle)]);
-        let k = SessionKey::new(Provider::Claude, "a");
-
-        // Unknown letters neither act nor close the menu.
-        app.handle_key(ctrl('x'));
-        app.handle_key(key('z'));
-        assert_eq!(app.mode, Mode::RowMenu { key: k.clone() });
-
-        app.handle_key(key('l'));
-        assert!(matches!(app.mode, Mode::LinkInput { .. }));
-        app.handle_key(code(KeyCode::Esc));
-
-        app.handle_key(ctrl('x'));
-        app.handle_key(key('d'));
-        assert!(matches!(app.mode, Mode::DeleteDialog { .. }));
-        app.handle_key(code(KeyCode::Esc));
-
-        // h hides through the dialog, and on a hidden row restores at once.
-        app.handle_key(ctrl('x'));
-        app.handle_key(key('h'));
-        assert!(matches!(app.mode, Mode::HideDialog { .. }));
-        app.handle_key(code(KeyCode::Enter));
-        assert!(app.view_of(&k).unwrap().is_hidden());
-        app.handle_key(ctrl('o'));
-        app.selected = Some(k.clone());
-        app.handle_key(ctrl('x'));
-        app.handle_key(key('h'));
-        assert_eq!(app.mode, Mode::Normal);
-        assert!(!app.view_of(&k).unwrap().is_hidden());
-        assert!(app.draft.buffer.is_empty());
-    }
-
-    #[test]
-    fn corrupt_metadata_disables_editing_but_keeps_list() {
+    fn corrupt_metadata_keeps_the_list_and_the_file() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(Paths::at(dir.path()).metadata_json(), b"{oops").unwrap();
-        let mut app = app_with(&dir, vec![session(Provider::Claude, "a", RuntimeState::Idle)]);
+        let app = app_with(&dir, vec![session(Provider::Claude, "a", RuntimeState::Idle)]);
         assert!(app.metadata_error.is_some());
         assert_eq!(app.session_keys_in_order().len(), 1);
-        app.handle_key(ctrl('x'));
-        app.handle_key(key('c'));
-        assert!(matches!(app.mode, Mode::Message(ref m) if m.contains("cannot edit metadata")));
         assert_eq!(
             std::fs::read(Paths::at(dir.path()).metadata_json()).unwrap(),
             b"{oops"
         );
-    }
-
-    #[test]
-    fn hide_dialog_offers_stop_only_for_live_rows() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = app_with(&dir, vec![]);
-        app.apply_discovery(
-            Provider::Claude,
-            Ok(discovery(
-                vec![session(Provider::Claude, "live", RuntimeState::Running)],
-                true,
-            )),
-        );
-        app.handle_key(ctrl('x'));
-        app.handle_key(key('h'));
-        assert!(matches!(app.mode, Mode::HideDialog { live: true, .. }));
-        // Other letters do nothing; 's' requests stop-then-hide.
-        assert!(app.handle_key(key('y')).is_empty());
-        assert!(matches!(app.mode, Mode::HideDialog { .. }));
-        let effects = app.handle_key(key('s'));
-        assert!(matches!(
-            effects.as_slice(),
-            [Effect::Stop { then_hide: true, .. }]
-        ));
-        assert!(!app.selected_view().unwrap().is_hidden());
     }
 
     #[test]
@@ -2029,8 +1755,7 @@ mod tests {
         let k = SessionKey::new(Provider::Codex, "a");
 
         // Esc backs out; other keys are ignored.
-        app.handle_key(ctrl('x'));
-        app.handle_key(key('d'));
+        app.handle_key(code(KeyCode::Delete));
         assert_eq!(
             app.mode,
             Mode::DeleteDialog {
@@ -2043,17 +1768,22 @@ mod tests {
         assert!(app.handle_key(code(KeyCode::Esc)).is_empty());
         assert_eq!(app.mode, Mode::Normal);
 
-        app.handle_key(ctrl('x'));
-        app.handle_key(key('d'));
+        // Backspace, the Mac's "delete" key, does the same.
+        app.handle_key(code(KeyCode::Backspace));
+        assert!(matches!(app.mode, Mode::DeleteDialog { .. }));
         assert_eq!(
             app.handle_key(code(KeyCode::Enter)),
             vec![Effect::Delete(k.clone())]
         );
         assert_eq!(app.mode, Mode::Normal);
 
-        // Delete and Backspace on an empty prompt no longer delete.
-        app.handle_key(code(KeyCode::Backspace));
+        // With text in the prompt, both keys edit the text instead.
+        app.handle_key(key('a'));
+        app.handle_key(key('b'));
+        app.handle_key(code(KeyCode::Left));
         app.handle_key(code(KeyCode::Delete));
+        app.handle_key(code(KeyCode::Backspace));
+        assert!(app.draft.buffer.is_empty());
         assert_eq!(app.mode, Mode::Normal);
     }
 
@@ -2070,8 +1800,7 @@ mod tests {
         );
         // Delete, then Enter: no separate stop step. The adapter stops it.
         let k = SessionKey::new(Provider::Claude, "a");
-        app.handle_key(ctrl('x'));
-        app.handle_key(key('d'));
+        app.handle_key(code(KeyCode::Delete));
         assert_eq!(
             app.mode,
             Mode::DeleteDialog {
@@ -2079,14 +1808,7 @@ mod tests {
                 live: true
             }
         );
-        assert_eq!(
-            app.handle_key(code(KeyCode::Enter)),
-            vec![Effect::Delete(k.clone())]
-        );
-
-        // A stopped row is history, but it stays under the cursor.
-        app.apply_stopped(k.clone(), false, Ok(StopResult::Confirmed));
-        assert_eq!(app.selected, Some(k));
+        assert_eq!(app.handle_key(code(KeyCode::Enter)), vec![Effect::Delete(k)]);
     }
 
     #[test]
@@ -2094,7 +1816,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = app_with(&dir, vec![session(Provider::Codex, "a", RuntimeState::Stopped)]);
         let k = SessionKey::new(Provider::Codex, "a");
-        app.add_link(&k, "https://github.com/o/r/pull/1").unwrap();
+        app.store
+            .update(|m| m.entry(&k).hidden_at = Some(Utc::now()))
+            .unwrap();
 
         app.apply_deleted(
             k.clone(),
@@ -2111,31 +1835,6 @@ mod tests {
         assert!(!app.sessions.contains_key(&k));
         assert!(app.store.load().unwrap().get(&k).is_none());
         assert!(app.cache.load().unwrap().sessions.iter().all(|s| s.key != k));
-    }
-
-    #[test]
-    fn unconfirmed_stop_does_not_hide() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = app_with(&dir, vec![session(Provider::Claude, "a", RuntimeState::Running)]);
-        let k = SessionKey::new(Provider::Claude, "a");
-        app.apply_stopped(
-            k.clone(),
-            true,
-            Ok(StopResult::Requested { note: "async".into() }),
-        );
-        assert!(!app.meta_for(&k).is_hidden());
-        app.apply_stopped(
-            k.clone(),
-            true,
-            Err(AdapterError::Unsupported {
-                provider: Provider::Claude,
-                operation: Operation::Stop,
-                reason: "p0".into(),
-            }),
-        );
-        assert!(!app.meta_for(&k).is_hidden());
-        app.apply_stopped(k.clone(), true, Ok(StopResult::Confirmed));
-        assert!(app.meta_for(&k).is_hidden());
     }
 
     #[test]
@@ -2886,10 +2585,6 @@ mod tests {
                 .as_slice(),
             [Effect::Refresh]
         ));
-
-        app.handle_key(ctrl('x'));
-        assert!(matches!(app.mode, Mode::RowMenu { .. }));
-        app.handle_key(code(KeyCode::Esc));
 
         // The prompt was never touched by any of it.
         assert!(app.draft.buffer.is_empty());
