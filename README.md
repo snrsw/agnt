@@ -22,6 +22,8 @@ To try it without touching your real data, set `AGNT_DATA_DIR` to a scratch dire
 
 The prompt uses Nerd Font glyphs. Set `AGNT_STYLE=plain` if your font lacks them.
 
+When a session starts waiting on you, agnt rings the terminal bell and asks for a desktop notification (OSC 9). Set `AGNT_NOTIFY=off` to turn that off.
+
 ## Usage
 
 The prompt at the bottom is always live: type a task and press `Enter` to start a session. Actions are Ctrl chords; `?` on an empty prompt lists them all.
