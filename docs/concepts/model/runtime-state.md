@@ -12,11 +12,14 @@ sources:
   - id: adr-0001
     resource: https://github.com/snrsw/agnt/blob/main/docs/adr/0001-architecture.md
     title: "ADR-0001, D5"
+  - id: app-rs
+    resource: https://github.com/snrsw/agnt/blob/main/src/app.rs
+    title: src/app.rs
 ---
 
 # Values
 
-Runtime state comes only from the provider. The user cannot set it.[^state-rs]
+Runtime state comes only from the provider. The user cannot set it.[^state-rs] One observation comes from the provider's hook rather than its listing: while the session's `PermissionRequest` hook is holding a request open in agnt, the row is `waiting_approval`, whatever the last listing said. See [Approve from the list](/operations/approve.md).[^app-rs]
 
 | Value | Label | Sort rank | Live |
 |---|---|---|---|
@@ -48,3 +51,4 @@ When an observation goes stale, the previous state is kept as `last_known_state`
 
 [^state-rs]: src/model/state.rs
 [^adr-0001]: ADR-0001, D5
+[^app-rs]: src/app.rs

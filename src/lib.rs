@@ -12,8 +12,10 @@
 //! - `storage`: metadata, cache, locking, schema
 //! - `git` / `github`: cwd git info and link enrichment
 //! - `workspace`: what git last said about live directories
+//! - `approval`: permission prompts answered from the list, through a hook
 
 pub mod app;
+pub mod approval;
 pub mod cli;
 pub mod git;
 pub mod github;

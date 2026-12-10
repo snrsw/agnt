@@ -15,6 +15,7 @@ use crossterm::event::{
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
+use crate::approval::{self, Answer, Pending};
 use crate::model::{
     Origin, Provider, Runtime, RuntimeState, Session, SessionKey, SessionMeta, SessionView, View, Workspace,
     session::sort_views,
@@ -63,6 +64,8 @@ pub enum AppEvent {
         git: Result<Option<Workspace>, AdapterError>,
         took: std::time::Duration,
     },
+    /// A session's permission hook asked, or stopped asking.
+    Approval(approval::Event),
 }
 
 /// How long Backspace or Delete has to rest after erasing prompt text before
@@ -71,6 +74,25 @@ pub enum AppEvent {
 /// last character erases it with the press, and the first repeat follows
 /// after that delay (about 500 to 660 ms by default on common systems).
 const ERASE_SETTLE: Duration = Duration::from_millis(1200);
+
+/// Said when a permission request is answered, or open, after its session
+/// stopped waiting for it.
+const STOPPED_WAITING: &str = "The session stopped waiting for this answer.";
+
+/// How long a request nobody opens stays in the list before it goes back to
+/// its session, so a list left on screen does not keep a session waiting
+/// until its hook times out.
+pub const APPROVAL_UNOPENED: Duration = Duration::from_secs(30);
+/// How long an open dialog holds its request, kept under the hook timeout
+/// the README suggests, so the session gets its own dialog rather than a
+/// timed-out hook when the user has walked away.
+pub const APPROVAL_OPEN: Duration = Duration::from_secs(90);
+/// The longest the list holds any request, however often its dialog is
+/// opened and closed: well under the hooks' default timeout of 600 s.
+pub const APPROVAL_HOLD_MAX: Duration = Duration::from_secs(120);
+/// How long `y` and `n` are ignored after a permission dialog opens, so keys
+/// typed for something else just before it appeared cannot answer it.
+const APPROVAL_SETTLE: Duration = Duration::from_millis(300);
 
 /// How many turns the conversation panel keeps; more than fit on screen.
 const CONVERSATION_TURNS: usize = 40;
@@ -102,6 +124,11 @@ pub enum Mode {
     /// Enter on a row whose state does not decide attach vs. resume.
     ChooseAction {
         key: SessionKey,
+    },
+    /// A session's permission request, opened from its row. `y` allows,
+    /// `n` denies, Enter answers it in the session instead.
+    Approval {
+        id: u64,
     },
     QuitConfirm,
     Message(String),
@@ -383,6 +410,25 @@ pub struct App {
     /// the sessions, joined in when a row is drawn, and never cached: nothing
     /// shown predates this run.
     workspaces: Workspaces,
+    /// Permission requests the sessions' hooks are holding open, oldest
+    /// first. Each holds the only line back to its hook, so dropping one
+    /// answers it with "no decision" and the tool asks the user itself.
+    approvals: Vec<Pending>,
+    /// Whether the terminal says agnt has the user's focus. Requests are held
+    /// only then: a session in another terminal the user has turned to must
+    /// show its own prompt. A terminal that never reports focus is taken as
+    /// focused.
+    focused: bool,
+    /// When the permission dialog last opened. See `APPROVAL_SETTLE`.
+    approval_opened: Option<Instant>,
+    /// The terminal's size, as of the last frame or resize. Allowing what
+    /// the user could not read is not allowed, and whether a request fits
+    /// is worked out for this size, as drawing does.
+    screen: ratatui::layout::Rect,
+    /// Providers whose running sessions agnt can attach to, as their
+    /// adapters say. Enter on another's permission request leaves it to the
+    /// terminal the session runs in.
+    attachable: BTreeSet<Provider>,
     store: MetadataStore,
     cache: CacheStore,
 }
@@ -442,6 +488,11 @@ impl App {
             notice: None,
             erase_run: None,
             workspaces: Workspaces::default(),
+            approvals: Vec::new(),
+            focused: true,
+            approval_opened: None,
+            screen: Default::default(),
+            attachable: BTreeSet::new(),
             store,
             cache,
         };
@@ -466,13 +517,170 @@ impl App {
     /// work, what git last said about its directory. A finished conversation
     /// is not described by whatever its directory holds today.
     fn view(&self, s: &Session) -> SessionView {
+        let mut session = s.clone();
+        // A request its hook is holding is a wait on the user seen first
+        // hand, whatever the last listing said.
+        if let Some(p) = self.approval_for(&s.key) {
+            let since = chrono::TimeDelta::from_std(p.asked.elapsed()).unwrap_or_default();
+            session.runtime = Runtime::observed(
+                RuntimeState::WaitingApproval,
+                "permission hook",
+                Utc::now() - since,
+            );
+        }
         SessionView {
-            session: s.clone(),
+            session,
             meta: self.meta_for(&s.key),
             workspace: self
                 .is_live_listed(s)
                 .then(|| self.workspaces.get(&s.cwd).cloned())
                 .flatten(),
+        }
+    }
+
+    /// Whether the list takes permission requests now: only while it has
+    /// the terminal's focus. The listener passes the others back itself.
+    pub fn takes_requests(&self) -> bool {
+        self.focused
+    }
+
+    /// Whether Enter on `provider`'s request can attach to the session.
+    pub fn can_attach(&self, provider: Provider) -> bool {
+        self.attachable.contains(&provider)
+    }
+
+    /// As the adapters would say on startup.
+    #[cfg(test)]
+    pub fn let_attach(&mut self, provider: Provider) {
+        self.attachable.insert(provider);
+    }
+
+    /// When the next request is due to go back to its session.
+    pub fn next_give_back(&self) -> Option<Instant> {
+        self.approvals.iter().filter_map(|p| p.give_back_at).min()
+    }
+
+    /// Give back every request that has waited its time: `APPROVAL_UNOPENED`
+    /// on its row, `APPROVAL_OPEN` in its dialog.
+    pub fn give_back_due(&mut self) {
+        let now = Instant::now();
+        let (due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.approvals)
+            .into_iter()
+            .partition(|p| p.give_back_at.is_some_and(|at| now >= at));
+        self.approvals = kept;
+        if due.is_empty() {
+            return;
+        }
+        let open = due.iter().any(|p| self.mode == (Mode::Approval { id: p.id }));
+        for p in due {
+            self.asked_again(&p.key);
+            p.answer(Answer::Pass);
+        }
+        if open {
+            self.mode = Mode::Message(format!(
+                "This request went back to its session after {} s open, and it asks there.",
+                APPROVAL_OPEN.as_secs()
+            ));
+        } else {
+            self.notice = Some(
+                "a permission request nobody opened went back to its session, which asks it there".into(),
+            );
+        }
+    }
+
+    /// The terminal will not say when the user turns away (tmux with
+    /// `focus-events off`), so agnt cannot tell nobody sees a request: they
+    /// stay in their sessions unless a focus report arrives after all.
+    fn without_focus_reports(&mut self) {
+        self.focused = false;
+        self.notice = Some("tmux focus-events is off, so permission requests stay in their sessions".into());
+    }
+
+    /// The oldest permission request `key`'s hook is holding open.
+    pub fn approval_for<'a>(&'a self, key: &'a SessionKey) -> Option<&'a Pending> {
+        self.approvals_for(key).next()
+    }
+
+    /// Every request `key`'s hooks are holding open, oldest first. The
+    /// listener says when a hook stops waiting, and the request goes then.
+    pub fn approvals_for<'a>(&'a self, key: &'a SessionKey) -> impl Iterator<Item = &'a Pending> {
+        self.approvals.iter().filter(move |p| &p.key == key)
+    }
+
+    pub fn approval_by_id(&self, id: u64) -> Option<&Pending> {
+        self.approvals.iter().find(|p| p.id == id)
+    }
+
+    /// Answer one request and let its hook go. A hook that went away in the
+    /// meantime got nothing, and the user is told so.
+    fn answer(&mut self, id: u64, answer: Answer) {
+        let Some(i) = self.approvals.iter().position(|p| p.id == id) else {
+            return;
+        };
+        let p = self.approvals.remove(i);
+        if !p.is_open() {
+            self.mode = Mode::Message(STOPPED_WAITING.into());
+        }
+        p.answer(answer);
+    }
+
+    /// Hand every request back to its session's own dialog. Called when the
+    /// terminal goes to a session: nobody sees the list then, and the
+    /// session being attached to must show its prompt. `why` goes in the
+    /// footer when any request was waiting.
+    pub fn release_approvals(&mut self, why: Option<&str>) {
+        if self.approvals.is_empty() {
+            return;
+        }
+        for p in std::mem::take(&mut self.approvals) {
+            if why.is_some() {
+                self.asked_again(&p.key);
+            }
+            p.answer(Answer::Pass);
+        }
+        if matches!(self.mode, Mode::Approval { .. }) {
+            self.mode = Mode::Normal;
+        }
+        if let Some(why) = why {
+            self.notice = Some(why.to_string());
+        }
+    }
+
+    /// Take a request only for a session the list shows, where the user can
+    /// see it. Any other is passed straight back to its tool. Returns
+    /// whether it was taken.
+    fn take_approval(&mut self, mut p: Pending) -> bool {
+        let hidden = self.metas.get(&p.key).is_some_and(|m| m.is_hidden());
+        if !p.is_open() {
+            return false;
+        }
+        if !self.takes_requests() || !self.sessions.contains_key(&p.key) || hidden {
+            p.answer(Answer::Pass);
+            return false;
+        }
+        p.hold();
+        Self::hold_for(&mut p, APPROVAL_UNOPENED);
+        // Already news: the next listing saying it waits is not.
+        self.waiting.insert(p.key.clone(), true);
+        self.approvals.push(p);
+        true
+    }
+
+    /// Open the dialog for one request.
+    fn open_approval(&mut self, id: u64) {
+        self.mode = Mode::Approval { id };
+        self.approval_opened = Some(Instant::now());
+        if let Some(p) = self.approvals.iter_mut().find(|p| p.id == id) {
+            Self::hold_for(p, APPROVAL_OPEN);
+        }
+    }
+
+    /// The session stopped asking: it was answered there, stopped, or its
+    /// hook timed out.
+    fn withdraw_approval(&mut self, id: u64) {
+        self.approvals.retain(|p| p.id != id);
+        if self.mode == (Mode::Approval { id }) {
+            self.mode = Mode::Message(STOPPED_WAITING.into());
         }
     }
 
@@ -790,6 +998,17 @@ impl App {
         if self.waiting.insert(s.key.clone(), now) == Some(false) && now && !hidden {
             self.started_waiting.push(s.key.clone());
         }
+    }
+
+    /// A request went back to its session while nobody was looking, so the
+    /// next listing saying it waits is news again.
+    fn asked_again(&mut self, key: &SessionKey) {
+        self.waiting.insert(key.clone(), false);
+    }
+
+    /// Hold `p` for `time` more, within `APPROVAL_HOLD_MAX` of its asking.
+    fn hold_for(p: &mut Pending, time: Duration) {
+        p.give_back_at = Some((Instant::now() + time).min(p.asked + APPROVAL_HOLD_MAX));
     }
 
     /// The user is about to work in this session, so its next wait is theirs
@@ -1110,6 +1329,24 @@ impl App {
                 self.handle_mouse(mouse);
                 Vec::new()
             }
+            // The user turned to another terminal, perhaps the session's
+            // own: its prompt goes back there.
+            Event::FocusLost => {
+                self.focused = false;
+                self.release_approvals(Some(
+                    "permission requests went back to their sessions, which ask them there",
+                ));
+                Vec::new()
+            }
+            Event::FocusGained => {
+                self.focused = true;
+                Vec::new()
+            }
+            // Nothing counts as shown until it is drawn at the new size.
+            Event::Resize(..) => {
+                self.screen = ratatui::layout::Rect::default();
+                Vec::new()
+            }
             _ => Vec::new(),
         }
     }
@@ -1241,6 +1478,71 @@ impl App {
                 }
                 _ => Vec::new(),
             },
+            // Allowing runs something, so it has its own key: a held Enter,
+            // which opened this, can only ever attach. Keys typed just
+            // before the dialog appeared do not answer it, and a request
+            // that did not fit on the screen cannot be allowed from here.
+            Mode::Approval { id } => {
+                let target = self.approval_by_id(id).map(|p| p.key.clone());
+                let settled = self
+                    .approval_opened
+                    .is_none_or(|at| at.elapsed() >= APPROVAL_SETTLE);
+                match key.code {
+                    KeyCode::Char('y')
+                        if !ctrl && settled && crate::ui::approval_fits(self, id, self.screen) =>
+                    {
+                        self.mode = Mode::Normal;
+                        self.answer(id, Answer::Allow);
+                        Vec::new()
+                    }
+                    KeyCode::Char('y') if !ctrl && settled => {
+                        self.notice = Some(
+                            "this request did not fit on screen: enter answers it in the session".into(),
+                        );
+                        Vec::new()
+                    }
+                    KeyCode::Char('n') if !ctrl && settled => {
+                        self.mode = Mode::Normal;
+                        self.answer(id, Answer::Deny);
+                        Vec::new()
+                    }
+                    // The session shows its own prompt for this request: here
+                    // once it gets the terminal, or where it runs when agnt
+                    // cannot attach to it.
+                    KeyCode::Enter => {
+                        self.mode = Mode::Normal;
+                        self.answer(id, Answer::Pass);
+                        match target {
+                            Some(key) if self.can_attach(key.provider) => {
+                                vec![Effect::Attach(key)]
+                            }
+                            Some(key) => {
+                                self.mode = Mode::Message(format!(
+                                    "{} asks again in the terminal it runs in.",
+                                    key.provider.label()
+                                ));
+                                Vec::new()
+                            }
+                            None => Vec::new(),
+                        }
+                    }
+                    // Still unanswered: the session waits for it until it is
+                    // answered or its hook gives up.
+                    KeyCode::Esc => {
+                        self.mode = Mode::Normal;
+                        // Left for later: it waits as long again before it goes back.
+                        if let Some(p) = self.approvals.iter_mut().find(|p| p.id == id) {
+                            Self::hold_for(p, APPROVAL_UNOPENED);
+                        }
+                        self.notice = Some(format!(
+                            "the session is still waiting; unless you open it, it gets the request back in {} s",
+                            APPROVAL_UNOPENED.as_secs()
+                        ));
+                        Vec::new()
+                    }
+                    _ => Vec::new(),
+                }
+            }
             Mode::QuitConfirm => match key.code {
                 KeyCode::Enter => {
                     self.should_quit = true;
@@ -1433,6 +1735,10 @@ impl App {
             return Vec::new();
         };
         let k = v.session.key.clone();
+        if let Some(id) = self.approval_for(&k).map(|p| p.id) {
+            self.open_approval(id);
+            return Vec::new();
+        }
         match v.state() {
             s if s.is_live() => vec![Effect::Attach(k)],
             RuntimeState::Stopped => vec![Effect::Resume(k)],
@@ -1491,6 +1797,24 @@ impl App {
         );
         let done = matches!(event, AppEvent::RefreshDone);
         let mut effects = Vec::new();
+        if let AppEvent::Approval(approval::Event::Asked(p)) = event {
+            // A request is the moment the user is needed, whatever the
+            // listing says, so it is news even for a session already
+            // waiting. The notice names the tool and not what it would run:
+            // desktop notifications are seen, and kept, beyond the terminal.
+            let key = p.key.clone();
+            let tool = p.description.tool.clone();
+            if self.take_approval(p)
+                && let Some(v) = self.view_of(&key)
+            {
+                effects.push(Effect::Notify(format!(
+                    "agnt: {} asks to use {}",
+                    crate::model::text::truncate_to_width(&v.title().0, 40),
+                    crate::model::text::truncate_to_width(&tool, 30)
+                )));
+            }
+            return effects;
+        }
         self.handle_app_event(event);
         if started || (done && std::mem::take(&mut self.refresh_queued)) {
             effects.push(Effect::Refresh);
@@ -1572,6 +1896,11 @@ impl App {
             // The shell drew; the next frame picks the screen up.
             AppEvent::ShellDrew => {}
             AppEvent::WorkspaceRead { cwd, git, took } => self.workspaces.apply_read(&cwd, git, took),
+            // `absorb` takes these, so it can say so.
+            AppEvent::Approval(approval::Event::Asked(p)) => {
+                self.take_approval(p);
+            }
+            AppEvent::Approval(approval::Event::Withdrawn(id)) => self.withdraw_approval(id),
         }
     }
 }
@@ -1681,6 +2010,62 @@ fn spawn_auto_refresh(app: &mut App, adapters: &[Arc<dyn Adapter>], tx: mpsc::Se
     }
 }
 
+/// Give the terminal to `plan` and take it back. Nobody sees the list
+/// meanwhile, so every permission request goes back to its own session's
+/// prompt, and new ones are passed at once, until the list is back; then the
+/// user is in front of it again, whatever focus did meanwhile.
+async fn hand_over(
+    app: &mut App,
+    guard: &mut terminal::TerminalGuard,
+    gate: &terminal::InputGate,
+    plan: &crate::providers::AttachPlan,
+    approvals_open: &tokio::sync::watch::Sender<bool>,
+) -> std::io::Result<std::process::ExitStatus> {
+    approvals_open.send_replace(false);
+    app.release_approvals(None);
+    let status = terminal::handoff(guard, gate, plan).await;
+    app.focused = true;
+    approvals_open.send_replace(true);
+    status
+}
+
+/// Listen for the sessions' permission hooks, and pass what they ask to the
+/// event loop. The returned file is the socket, removed when it is dropped.
+/// Another list already listening keeps the requests; this one says so in
+/// the footer, as it does a socket that cannot be made.
+async fn listen_for_approvals(
+    app: &mut App,
+    paths: &Paths,
+    tx: mpsc::Sender<AppEvent>,
+    open: tokio::sync::watch::Receiver<bool>,
+) -> Option<approval::SocketFile> {
+    let note = match approval::Listener::bind(&approval::socket_path(paths)).await {
+        Ok(Some(listener)) => return Some(listener.serve(tx, AppEvent::Approval, open)),
+        Ok(None) => "another agnt list is answering permission requests".to_string(),
+        Err(e) => format!("permission requests cannot reach this list: {e}"),
+    };
+    app.notice = Some(note);
+    None
+}
+
+/// Whether tmux, when agnt runs in it, passes focus changes on. It does not
+/// unless `focus-events` is on, its default being off. Outside tmux, or
+/// when tmux cannot be asked, the terminal's own reports are trusted.
+async fn tmux_reports_focus() -> bool {
+    if std::env::var_os("TMUX").is_none() {
+        return true;
+    }
+    let asked = tokio::process::Command::new("tmux")
+        .args(["show-options", "-gv", "focus-events"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    match tokio::time::timeout(Duration::from_secs(1), asked).await {
+        Ok(Ok(out)) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim() != "off",
+        _ => true,
+    }
+}
+
 /// Start the embedded shell, sized to the text area it will be drawn in.
 ///
 /// Errors land in the app as a notice rather than being returned: a shell
@@ -1734,6 +2119,16 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
     // for a prompt. Nothing blocks on it: the reader thread does the waiting.
     start_shell(&mut app, &mut guard, &ev_tx)?;
 
+    // Permission requests from the sessions' hooks. Open while the list is
+    // on screen; closed, so every request goes back to its tool, while the
+    // terminal is handed to a session.
+    let (approvals_open, open_rx) = tokio::sync::watch::channel(true);
+    let _socket = listen_for_approvals(&mut app, &paths, ev_tx.clone(), open_rx.clone()).await;
+    if !tmux_reports_focus().await {
+        app.without_focus_reports();
+        approvals_open.send_replace(app.takes_requests());
+    }
+
     // A started session can take a moment to show up in its provider's
     // listing; until it does, keep asking rather than leave it at Starting.
     let mut starting_poll = tokio::time::interval(STARTING_POLL);
@@ -1745,8 +2140,12 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
     // timer would rescan without learning anything new.
     let mut polled = Vec::new();
     for adapter in &adapters {
-        if adapter.capabilities().await.observe.is_supported() {
+        let caps = adapter.capabilities().await;
+        if caps.observe.is_supported() {
             polled.push(adapter.clone());
+        }
+        if caps.attach.is_supported() {
+            app.attachable.insert(adapter.provider());
         }
     }
     // The branch and uncommitted work shown on live rows, read after each
@@ -1760,7 +2159,9 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
         // into must not be drawn as if it were still there.
         app.poll_shell_cwd();
         app.reap_shell();
-        let (rows, cols) = ui::shell_area_size(guard.terminal().size()?.into());
+        // Also what a resize cleared: only what is drawn counts as shown.
+        app.screen = guard.terminal().size()?.into();
+        let (rows, cols) = ui::shell_area_size(app.screen);
         app.fit_shell(rows, cols);
 
         guard.terminal().draw(|f| ui::draw(f, &app))?;
@@ -1788,6 +2189,7 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
         // Recomputed each turn, so a session that starts working shortens the
         // wait at once. No timer at all when nothing can be polled.
         let auto_due = app.next_auto_refresh().filter(|_| !polled.is_empty());
+        let give_back = app.next_give_back();
 
         tokio::select! {
             Some(ev) = in_rx.recv() => {
@@ -1795,6 +2197,8 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
                 while let Ok(ev) = in_rx.try_recv() {
                     effects.extend(app.handle_event(ev));
                 }
+                // Focus decides whether requests reach the list at all.
+                approvals_open.send_if_modified(|open| std::mem::replace(open, app.takes_requests()) != *open);
             }
             Some(ev) = ev_rx.recv() => {
                 effects.extend(app.absorb(ev));
@@ -1807,6 +2211,9 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
             }
             _ = tokio::time::sleep_until(auto_due.unwrap_or_else(Instant::now).into()), if auto_due.is_some() => {
                 spawn_auto_refresh(&mut app, &polled, ev_tx.clone());
+            }
+            _ = tokio::time::sleep_until(give_back.unwrap_or_else(Instant::now).into()), if give_back.is_some() => {
+                app.give_back_due();
             }
             else => break,
         }
@@ -1853,7 +2260,7 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
                             if !plan.note.is_empty() {
                                 app.mode = Mode::Message(plan.note.clone());
                             }
-                            let status = terminal::handoff(&mut guard, &gate, &plan).await;
+                            let status = hand_over(&mut app, &mut guard, &gate, &plan, &approvals_open).await;
                             app.mode = match status {
                                 Ok(s) if s.success() => {
                                     Mode::Message("Back in the list. Refreshing state.".into())
@@ -1880,7 +2287,7 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
                 }
                 Effect::RunPlan(plan) => {
                     app.mode = Mode::Message(plan.note.clone());
-                    let status = terminal::handoff(&mut guard, &gate, &plan).await;
+                    let status = hand_over(&mut app, &mut guard, &gate, &plan, &approvals_open).await;
                     app.mode = match status {
                         Ok(s) if s.success() => Mode::Message("Back in the list. Refreshing.".into()),
                         Ok(s) => Mode::Message(format!("{} exited with {s}.", plan.program.display())),
@@ -1953,7 +2360,10 @@ mod tests {
     fn app_with(dir: &tempfile::TempDir, sessions: Vec<Session>) -> App {
         let paths = Paths::at(dir.path());
         CacheStore::new(&paths).save(&sessions).unwrap();
-        App::load(&paths)
+        let mut app = App::load(&paths);
+        // As the adapters say: Claude sessions can be attached to, Codex not.
+        app.attachable.insert(Provider::Claude);
+        app
     }
 
     fn discovery(sessions: Vec<Session>, complete: bool) -> Discovery {
@@ -3535,5 +3945,370 @@ mod tests {
             notice_sequence(&format!("agnt: {title} needs you")),
             "\x1b]9;agnt: evil]0;owned[2J needs you\x07\x07"
         );
+    }
+
+    // ----- permission requests from the sessions' hooks ----------------
+
+    fn ask(id: u64, session: &str) -> (Pending, tokio::sync::oneshot::Receiver<Answer>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let request = approval::Request {
+            provider: Provider::Claude,
+            session_id: session.into(),
+            tool_name: "Bash".into(),
+            tool_input: serde_json::json!({ "command": "rm -rf build" }),
+        };
+        (Pending::new(id, request, tx, None), rx)
+    }
+
+    fn asked(app: &mut App, id: u64, session: &str) -> (Vec<Effect>, tokio::sync::oneshot::Receiver<Answer>) {
+        let (p, rx) = ask(id, session);
+        (app.absorb(AppEvent::Approval(approval::Event::Asked(p))), rx)
+    }
+
+    fn select(app: &mut App, id: &str) {
+        app.selected = Some(SessionKey::new(Provider::Claude, id));
+    }
+
+    /// As if the dialog for `id` had been on a large screen for a while.
+    fn shown(app: &mut App, _id: u64) {
+        app.approval_opened = Instant::now().checked_sub(APPROVAL_SETTLE);
+        app.screen = ratatui::layout::Rect::new(0, 0, 120, 40);
+    }
+
+    #[test]
+    fn a_request_nobody_opens_goes_back_to_its_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(
+            &dir,
+            vec![
+                session(Provider::Claude, "a", RuntimeState::Running),
+                session(Provider::Claude, "b", RuntimeState::Running),
+            ],
+        );
+        let long_ago = Instant::now() - APPROVAL_UNOPENED;
+        let (mut stale, mut stale_rx) = ask(1, "a");
+        stale.asked = long_ago;
+        app.absorb(AppEvent::Approval(approval::Event::Asked(stale)));
+        let (_, mut open_rx) = asked(&mut app, 2, "b");
+        let (_, mut fresh_rx) = asked(&mut app, 3, "b");
+        for p in app.approvals.iter_mut().filter(|p| p.id != 3) {
+            p.give_back_at = Some(Instant::now());
+        }
+        // The one on screen is being read, so it stays.
+        select(&mut app, "b");
+        app.handle_key(code(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Approval { id: 2 });
+        assert!(app.next_give_back().is_some_and(|at| at <= Instant::now()));
+
+        app.give_back_due();
+        assert_eq!(stale_rx.try_recv(), Ok(Answer::Pass));
+        assert!(open_rx.try_recv().is_err());
+        assert!(fresh_rx.try_recv().is_err());
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("nobody opened")));
+        assert!(app.next_give_back().is_some_and(|at| at > Instant::now()));
+
+        // Its age is how long it has waited.
+        let age = app
+            .view_of(&SessionKey::new(Provider::Claude, "b"))
+            .unwrap()
+            .session
+            .runtime;
+        assert!(format!("{age:?}").contains("WaitingApproval"));
+
+        // Left open while nobody answers, it goes back too, and says so.
+        for p in app.approvals.iter_mut() {
+            p.give_back_at = Some(Instant::now());
+        }
+        app.give_back_due();
+        assert_eq!(open_rx.try_recv(), Ok(Answer::Pass));
+        assert!(matches!(&app.mode, Mode::Message(m) if m.contains("after 90 s open")));
+    }
+
+    #[test]
+    fn no_request_is_held_longer_than_the_most() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session(Provider::Claude, "a", RuntimeState::Running)]);
+        select(&mut app, "a");
+        let (mut p, _rx) = ask(1, "a");
+        p.asked = Instant::now() - APPROVAL_HOLD_MAX + Duration::from_secs(5);
+        app.absorb(AppEvent::Approval(approval::Event::Asked(p)));
+        // Opening and closing it again does not keep it longer.
+        for _ in 0..3 {
+            app.handle_key(code(KeyCode::Enter));
+            app.handle_key(code(KeyCode::Esc));
+        }
+        app.handle_key(code(KeyCode::Enter));
+        assert!(
+            app.next_give_back()
+                .is_some_and(|at| at <= Instant::now() + Duration::from_secs(5))
+        );
+    }
+
+    #[test]
+    fn a_request_given_back_unseen_is_news_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session(Provider::Claude, "a", RuntimeState::Running)]);
+        let _ = asked(&mut app, 1, "a");
+        app.handle_event(Event::FocusLost);
+        assert_eq!(
+            app.waiting.get(&SessionKey::new(Provider::Claude, "a")),
+            Some(&false)
+        );
+    }
+
+    #[test]
+    fn without_focus_reports_requests_stay_in_their_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session(Provider::Claude, "a", RuntimeState::Running)]);
+        app.without_focus_reports();
+        assert!(!app.takes_requests());
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("focus-events")));
+        // A report after all: it does tell.
+        app.handle_event(Event::FocusGained);
+        assert!(app.takes_requests());
+    }
+
+    #[test]
+    fn a_resize_asks_again_whether_the_request_fits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session(Provider::Claude, "a", RuntimeState::Running)]);
+        select(&mut app, "a");
+        let (_, mut rx) = asked(&mut app, 1, "a");
+        app.handle_key(code(KeyCode::Enter));
+        shown(&mut app, 1);
+        app.handle_event(Event::Resize(80, 6));
+        app.handle_key(key('y'));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(app.mode, Mode::Approval { id: 1 });
+    }
+
+    #[test]
+    fn a_request_shows_as_waiting_and_is_news() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session(Provider::Claude, "a", RuntimeState::Running)]);
+        let key = SessionKey::new(Provider::Claude, "a");
+        let before = app.view_of(&key).unwrap().state();
+        let (effects, _rx) = asked(&mut app, 1, "a");
+        // The tool, but not the command: notifications outlive the terminal.
+        assert!(
+            matches!(effects.as_slice(), [Effect::Notify(t)] if t.ends_with("asks to use Bash") && !t.contains("rm")),
+            "{effects:?}"
+        );
+        assert_eq!(app.view_of(&key).unwrap().state(), RuntimeState::WaitingApproval);
+        app.handle_app_event(AppEvent::Approval(approval::Event::Withdrawn(1)));
+        assert_eq!(app.view_of(&key).unwrap().state(), before);
+    }
+
+    #[test]
+    fn y_allows_n_denies_and_enter_answers_in_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session(Provider::Claude, "a", RuntimeState::Running)]);
+        select(&mut app, "a");
+
+        let (_, mut rx) = asked(&mut app, 1, "a");
+        assert!(app.handle_key(code(KeyCode::Enter)).is_empty());
+        assert_eq!(app.mode, Mode::Approval { id: 1 });
+        // A held Enter does what Enter on the row did before: attach, where
+        // the session asks again itself.
+        assert_eq!(
+            app.handle_key(code(KeyCode::Enter)),
+            vec![Effect::Attach(SessionKey::new(Provider::Claude, "a"))]
+        );
+        assert_eq!(rx.try_recv(), Ok(Answer::Pass));
+
+        let (_, mut rx) = asked(&mut app, 2, "a");
+        app.handle_key(code(KeyCode::Enter));
+        shown(&mut app, 2);
+        app.handle_key(key('y'));
+        assert_eq!(rx.try_recv(), Ok(Answer::Allow));
+        assert_eq!(app.mode, Mode::Normal);
+
+        let (_, mut rx) = asked(&mut app, 3, "a");
+        app.handle_key(code(KeyCode::Enter));
+        shown(&mut app, 3);
+        app.handle_key(key('n'));
+        assert_eq!(rx.try_recv(), Ok(Answer::Deny));
+        assert!(
+            app.approval_for(&SessionKey::new(Provider::Claude, "a"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn what_was_not_shown_whole_cannot_be_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session(Provider::Claude, "a", RuntimeState::Running)]);
+        select(&mut app, "a");
+        let (_, mut rx) = asked(&mut app, 1, "a");
+        app.handle_key(code(KeyCode::Enter));
+        shown(&mut app, 1);
+        app.screen = ratatui::layout::Rect::new(0, 0, 80, 6);
+        app.handle_key(key('y'));
+        assert_eq!(app.mode, Mode::Approval { id: 1 });
+        assert!(rx.try_recv().is_err());
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("did not fit")));
+        // Denying needs no reading.
+        app.handle_key(key('n'));
+        assert_eq!(rx.try_recv(), Ok(Answer::Deny));
+    }
+
+    #[test]
+    fn keys_typed_as_the_dialog_opens_do_not_answer_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session(Provider::Claude, "a", RuntimeState::Running)]);
+        select(&mut app, "a");
+        let (_, mut rx) = asked(&mut app, 1, "a");
+        app.handle_key(code(KeyCode::Enter));
+        app.screen = ratatui::layout::Rect::new(0, 0, 120, 40);
+        app.handle_key(key('y'));
+        app.handle_key(key('n'));
+        assert_eq!(app.mode, Mode::Approval { id: 1 });
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_request_whose_hook_has_gone_is_not_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session(Provider::Claude, "a", RuntimeState::Running)]);
+        let key = SessionKey::new(Provider::Claude, "a");
+        let (p, rx) = ask(1, "a");
+        drop(rx);
+        let effects = app.absorb(AppEvent::Approval(approval::Event::Asked(p)));
+        assert!(effects.is_empty());
+        assert!(app.approval_for(&key).is_none());
+
+        // Gone after it was taken: the listener says so.
+        let (_, rx) = asked(&mut app, 2, "a");
+        assert!(app.approval_for(&key).is_some());
+        drop(rx);
+        app.absorb(AppEvent::Approval(approval::Event::Withdrawn(2)));
+        assert!(app.approval_for(&key).is_none());
+    }
+
+    #[test]
+    fn turning_to_another_terminal_gives_requests_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session(Provider::Claude, "a", RuntimeState::Running)]);
+        select(&mut app, "a");
+        let (_, mut held) = asked(&mut app, 1, "a");
+        app.handle_key(code(KeyCode::Enter));
+        app.handle_event(Event::FocusLost);
+        assert_eq!(held.try_recv(), Ok(Answer::Pass));
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("went back")));
+        assert_eq!(app.mode, Mode::Normal);
+        // The listener passes new ones back itself until focus returns.
+        assert!(!app.takes_requests());
+        app.handle_event(Event::FocusGained);
+        assert!(app.takes_requests());
+        let (_, mut back) = asked(&mut app, 3, "a");
+        assert!(back.try_recv().is_err());
+    }
+
+    #[test]
+    fn enter_on_a_codex_request_leaves_it_to_codex_where_it_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session(Provider::Codex, "c", RuntimeState::Running)]);
+        app.selected = Some(SessionKey::new(Provider::Codex, "c"));
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let request = approval::Request {
+            provider: Provider::Codex,
+            session_id: "c".into(),
+            tool_name: "exec".into(),
+            tool_input: serde_json::json!({ "command": ["ls"] }),
+        };
+        app.absorb(AppEvent::Approval(approval::Event::Asked(Pending::new(
+            1, request, tx, None,
+        ))));
+        app.handle_key(code(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Approval { id: 1 });
+        assert!(app.handle_key(code(KeyCode::Enter)).is_empty());
+        assert_eq!(rx.try_recv(), Ok(Answer::Pass));
+        assert!(
+            matches!(&app.mode, Mode::Message(m) if m.contains("where it runs") || m.contains("runs in"))
+        );
+    }
+
+    #[test]
+    fn an_answer_the_session_no_longer_waits_for_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session(Provider::Claude, "a", RuntimeState::Running)]);
+        select(&mut app, "a");
+        let (_, rx) = asked(&mut app, 1, "a");
+        app.handle_key(code(KeyCode::Enter));
+        shown(&mut app, 1);
+        drop(rx);
+        app.handle_key(key('n'));
+        assert_eq!(app.mode, Mode::Message(STOPPED_WAITING.into()));
+    }
+
+    #[test]
+    fn esc_and_other_keys_leave_the_request_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session(Provider::Claude, "a", RuntimeState::Running)]);
+        select(&mut app, "a");
+        let (_, mut rx) = asked(&mut app, 1, "a");
+        app.handle_key(code(KeyCode::Enter));
+        shown(&mut app, 1);
+        app.handle_key(key('x'));
+        app.handle_key(ctrl('y'));
+        assert_eq!(app.mode, Mode::Approval { id: 1 });
+        app.handle_key(code(KeyCode::Esc));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("still waiting")));
+        // Left for later, it waits as long again.
+        assert!(
+            app.next_give_back()
+                .is_some_and(|at| at > Instant::now() + APPROVAL_UNOPENED / 2)
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn requests_from_sessions_not_on_the_list_go_back_to_the_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session(Provider::Claude, "a", RuntimeState::Running)]);
+        let key = SessionKey::new(Provider::Claude, "a");
+        app.store
+            .update(|m| m.entry(&key).hidden_at = Some(Utc::now()))
+            .unwrap();
+        app = App::load(&Paths::at(dir.path()));
+        let (effects, mut rx) = asked(&mut app, 1, "a");
+        assert_eq!(rx.try_recv(), Ok(Answer::Pass), "hidden");
+        assert!(effects.is_empty());
+        let (_, mut rx) = asked(&mut app, 2, "unknown");
+        assert_eq!(rx.try_recv(), Ok(Answer::Pass), "unknown");
+    }
+
+    #[test]
+    fn handing_the_terminal_over_passes_every_request_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(
+            &dir,
+            vec![
+                session(Provider::Claude, "a", RuntimeState::Running),
+                session(Provider::Claude, "b", RuntimeState::Running),
+            ],
+        );
+        select(&mut app, "a");
+        let (_, mut a) = asked(&mut app, 1, "a");
+        let (_, mut b) = asked(&mut app, 2, "b");
+        app.handle_key(code(KeyCode::Enter));
+        app.release_approvals(None);
+        assert_eq!((a.try_recv(), b.try_recv()), (Ok(Answer::Pass), Ok(Answer::Pass)));
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn a_withdrawn_request_closes_its_dialog() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session(Provider::Claude, "a", RuntimeState::Running)]);
+        select(&mut app, "a");
+        let (_, _rx) = asked(&mut app, 1, "a");
+        app.handle_key(code(KeyCode::Enter));
+        app.handle_app_event(AppEvent::Approval(approval::Event::Withdrawn(1)));
+        assert!(matches!(app.mode, Mode::Message(_)));
+        // y now types nothing and answers nothing.
+        app.handle_key(key('y'));
+        assert_eq!(app.mode, Mode::Normal);
     }
 }

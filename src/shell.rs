@@ -356,6 +356,10 @@ impl PtyShell {
             std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into()),
         );
 
+        // A session started in this shell shows its permission prompts here,
+        // where the user is looking, rather than in the list behind it.
+        cmd.env(crate::approval::IN_LIST_SHELL, "1");
+
         let child = pair.slave.spawn_command(cmd).map_err(std::io::Error::other)?;
         let pid = child.process_id();
         drop(pair.slave);

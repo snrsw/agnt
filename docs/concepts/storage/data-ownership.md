@@ -25,6 +25,7 @@ sources:
 | Titles, [workflow state](/model/workflow-state.md), manual [links](/model/link.md), hidden markers | The user, through agnt | `metadata.json` |
 | Last observed list | Nobody; it is regenerated | `sessions-cache.json` |
 | A live session's branch and uncommitted work | git | Memory only, for the running TUI |
+| Permission requests waiting on the user | The session's tool | Memory only; `approvals.sock` exists only while the list runs ([Approve from the list](/operations/approve.md)) |
 | Settings and CLI paths | The user | `config.toml` (optional) |
 
 **agnt never copies conversation text into its own files.**[^adr-0001] Files live in the OS data directory for `agnt`, or in `AGNT_DATA_DIR`.[^readme]

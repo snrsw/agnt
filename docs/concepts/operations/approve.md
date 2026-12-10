@@ -1,0 +1,76 @@
+---
+type: Operation
+title: Approve from the list
+description: Answering a session's permission prompt from agnt's list, through the tools' own PermissionRequest hook, without attaching.
+resource: https://github.com/snrsw/agnt/blob/main/src/approval.rs
+tags: [operations, hooks, security]
+generated: { by: claude-opus-5-5, at: 2026-12-11T00:00:00Z }
+sources:
+  - id: approval-rs
+    resource: https://github.com/snrsw/agnt/blob/main/src/approval.rs
+    title: src/approval.rs
+  - id: app-rs
+    resource: https://github.com/snrsw/agnt/blob/main/src/app.rs
+    title: src/app.rs
+  - id: claude-hooks
+    resource: https://code.claude.com/docs/en/hooks.md
+    title: "Claude Code hooks: PermissionRequest"
+  - id: codex-hooks
+    resource: https://learn.chatgpt.com/docs/hooks.md
+    title: "Codex hooks: PermissionRequest"
+---
+
+# What it is
+
+Claude Code and Codex both run a `PermissionRequest` hook just before they ask the user to approve a tool call. A hook can answer allow or deny, or print nothing, in which case the tool shows its own dialog.[^claude-hooks][^codex-hooks] `agnt hook permission claude` and `agnt hook permission codex` are that hook. **The user adds it to the tool's settings themselves; agnt never edits another tool's configuration.** Codex also asks the user to trust a new hook once, in `/hooks`.[^codex-hooks]
+
+# How a request travels
+
+1. The tool runs the hook with the request on stdin: the session ID, the tool name and its input.
+2. The hook connects to `approvals.sock` in agnt's data directory. **No list running means no socket, and the hook exits at once with no output: the tool asks as if no hook were installed.**[^approval-rs]
+3. Connecting, sending the request and hearing back are bounded together. The list's event loop takes the request only while agnt has the terminal's focus and the session is on the list, and then answers `held`. **A list that does not say so within 2 seconds, because it is suspended, stuck or busy, is not waited on**: the hook gives up and the tool asks itself.[^approval-rs][^app-rs]
+4. The session's row reads `Needs approval` with the tool and what it would do, and agnt rings the terminal like any [wait on the user](/ui/views.md). Since requests are held only while agnt has focus, this is mostly the bell in front of the user; a request that arrives while they are elsewhere goes to the session's own prompt, and the list's usual "needs you" notice follows its next refresh. The notification names the tool only, not the command, since it is seen and kept outside the terminal.[^app-rs]
+5. The user answers; the hook prints the decision as the tool expects it and exits.
+
+A request is held only for a session the list shows: one agnt knows and has not hidden. Any other is passed straight back. A session started in the [shell behind the prompt](/ui/prompt.md) is on screen there, so its hook passes at once: agnt marks that shell with `AGNT_IN_LIST_SHELL`, which anything started from it inherits. A long-lived process first started there, such as a tmux server or a tool's background service, passes it on to every session it starts later, and their requests are then never held. Which tools only the session can answer is each provider module's to say: for Claude Code, `AskUserQuestion` and `ExitPlanMode`, whose approval needs the user's reply along with it; none is known for Codex.[^approval-rs]
+
+This is not an adapter operation and not in a provider's [capabilities](/providers/capabilities.md): agnt calls no CLI here, the tool calls agnt, and it works only where the user installed the hook.
+
+# Answering
+
+Enter on a row that asks opens the request: the command line by line, then every other field of the input as `name: value` (a `description` in text is shown last as a note; any other `description` is a field like the rest), with text such as an edit's old and new strings line by line, and each entry of a list or map (such as a MultiEdit's `edits`) on lines of its own, indented under its field. **Nothing in the request is left out**, since a field beside the command, like Claude's `dangerouslyDisableSandbox`, changes what allowing means. A command Codex sends as an argument vector is shown quoted as a shell would need it, so `["rm", "a b"]` does not read as two files.
+
+| Key | Answer |
+|---|---|
+| `y` | Allow, only when the whole request is on screen |
+| `n` | Deny. The session is told the user denied it from agnt |
+| Enter | Answer in the session. A session whose provider can [attach](/operations/attach-and-resume.md) (Claude) is attached, where its own dialog appears; any other (Codex) runs only in its own terminal, so its dialog appears there and the list says so |
+| Esc | Back to the list; the request keeps waiting for 30 s more, and the footer says so |
+
+**Allowing has its own key rather than Enter**, unlike every other dialog: Enter is what opened it, and a held or doubled Enter must never run a command. A second Enter gives this request back and attaches, which is what Enter on the row did before. `y` and `n` do nothing for 0.3 s after the dialog opens, so keys typed for something else cannot answer it. `y` on a request that did not fit says so in the footer.[^app-rs]
+
+**What was not read cannot be allowed.** A resize forgets what fit until the dialog is drawn again. Long lines are wrapped rather than cut, and a run of more than 16 blanks is written as a count, so nothing sits out of sight to the right. A request with more lines than the screen holds, or more than 500 lines or a line over 2,000 characters, shows as many as fit, says it can only be allowed in the session, and offers `n`, Enter and Esc. The same request on a taller terminal shows whole and can be allowed. When a session asks more than once, the dialog shows the first and says how many wait.[^app-rs]
+
+# Giving the prompt back
+
+A hook that is waiting hides the session's own dialog, so agnt gives every request back (no decision) whenever nobody is looking at the list: when the terminal reports that agnt lost focus (another window, tab or tmux pane, which may be the session's own; the footer then says the requests went back to be asked in the session), just before the terminal is handed to a session by attach, resume or an interactive start, and when agnt quits. Requests that arrive meanwhile are given back at once, by the listener, without reaching the list. **A request nobody opens goes back after 30 s**, and the footer says so; one whose dialog was closed with Esc gets another 30 s, so a list left on screen does not keep a session waiting until its hook times out; the one whose dialog is open stays. The row shows how long the request has waited. Coming back from a session counts as having the focus again. If the session stops waiting first (it was answered elsewhere, stopped, or its hook timed out), the hook hangs up and the row and any open dialog drop it, also when the list had not yet taken it.[^approval-rs]
+
+An open dialog holds its request for 90 s, then gives it back too and says so, so a user who walked away leaves the session its own dialog rather than a timed-out hook. However often it is opened and closed, no request is held more than 120 s after it was asked, well within the hooks' default timeout of 600 s. A request given back while nobody was looking is news again: the next listing that says the session waits notifies as usual.
+
+**Focus is only as good as the terminal's report.** In tmux with `focus-events` off, its default, agnt is never told the user turned away, so it takes no requests there and says so in the footer; a focus report arriving after all turns them on. Another terminal that does not report focus counts as always focused, so while agnt is open a session running in a terminal of its own waits for the list too, for up to 30 s unless its dialog is opened.[^claude-hooks][^codex-hooks]
+
+# Safety
+
+* **Only the same user.** The socket file is made readable and writable by its owner only as soon as it is bound, and each side checks the other's user ID before saying anything: the list ignores a hook run by another user, and the hook sends nothing to a list run by another user.[^approval-rs]
+* **What is shown is what would run.** Control characters and characters that reorder, hide or imitate text (bidi overrides, zero-width, tag and variation characters, non-ASCII spaces) are written out as `<U+XXXX>`, a carriage return included, so a command cannot overwrite its own line.[^approval-rs] The list is written by hand, not taken from Unicode's properties, and look-alike letters from other scripts are shown as they are, as are right-to-left words in a terminal that reorders them.
+* **One list answers.** A second agnt finds the socket taken, says so in the footer, and leaves the requests to the first for as long as it runs; started again after the first quits, it answers them. A list removes only the socket it made.
+* **The user's own processes are trusted**, as they already are to edit the tools' settings: anything running as the user could post a request to the list, or listen in agnt's place while it is not running.
+* **The hook and the list must agree on the data directory.** A hook run with a different `AGNT_DATA_DIR` finds no list and decides nothing.
+* **A hook never denies by failing.** Whatever goes wrong in it exits 0 with no output, including a hook line agnt cannot read (a mistyped provider, or one written for a newer agnt), since a failing hook shows an error in the session, and Claude Code denies the request when a `PermissionRequest` hook set to block on failure fails.[^cli-rs][^claude-hooks]
+* Nothing is stored; a request lives in memory while its hook waits. A request larger than 1 MiB is left to the tool.
+
+[^approval-rs]: src/approval.rs
+[^app-rs]: src/app.rs
+[^cli-rs]: src/cli.rs
+[^claude-hooks]: Claude Code hooks: PermissionRequest
+[^codex-hooks]: Codex hooks: PermissionRequest
