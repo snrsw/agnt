@@ -550,10 +550,16 @@ fn state_style(state: RuntimeState) -> Style {
 }
 
 /// What the footer says about the selected session: where it is, how it is
-/// filed, and its short id. One line, always present, so moving the cursor
-/// changes what it says and never where anything sits.
-fn detail_text(v: &SessionView) -> String {
+/// filed, and its short id. In the repository view it also gives the
+/// uncommitted work, which the compact rows there have no room for. One
+/// line, always present, so moving the cursor changes what it says and never
+/// where anything sits.
+fn detail_text(v: &SessionView, with_changes: bool) -> String {
     let mut facts = short_path(&v.session.cwd);
+    let changes = v.changes_label();
+    if with_changes && !changes.is_empty() {
+        facts.push_str(&format!("  ·  {changes}"));
+    }
     if v.workflow() != WorkflowState::Unclassified {
         facts.push_str(&format!("  ·  {}", v.workflow().label().to_lowercase()));
     }
@@ -633,6 +639,13 @@ fn meta_line(v: &SessionView, width: usize, now: DateTime<Utc>, selected: bool) 
 
     let mut meta = vec![v.session.provider().label().to_string(), v.state_label()];
     meta.push(place);
+    // Uncommitted work in the directory: what the agent has changed and not
+    // yet committed. A clean tree says nothing. Before the age, which a
+    // narrow card can lose with less harm.
+    let changes = v.changes_label();
+    if !changes.is_empty() {
+        meta.push(changes);
+    }
     meta.extend(v.age(now));
     let second = format!("{}{}", " ".repeat(W_GLYPH), meta.join(" · "));
 
@@ -940,7 +953,10 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
 
     // The selected session's details live here, on a line that is always
     // present, rather than on the row itself.
-    let detail = app.selected_view().map(|v| detail_text(&v)).unwrap_or_default();
+    let detail = app
+        .selected_view()
+        .map(|v| detail_text(&v, !app.view.is_cards()))
+        .unwrap_or_default();
     lines.push(Line::from(text::truncate_to_width(&detail, width)));
 
     if let Some(notice) = &app.notice {
@@ -1884,6 +1900,40 @@ mod tests {
         app.selected = Some(SessionKey::new(Provider::Claude, "c"));
         let on_third = positions(&app);
         assert_eq!(on_first, on_third);
+    }
+
+    /// A live row's uncommitted work shows on its card, and in the repository
+    /// view, whose rows have no room for it, on the footer for the selected
+    /// session.
+    #[test]
+    fn uncommitted_work_shows_on_the_card_and_the_footer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(
+            &dir,
+            vec![session("a", "Fix the auth handler", RuntimeState::Running)],
+        );
+        app.selected = Some(SessionKey::new(Provider::Claude, "a"));
+        for cwd in app.workspaces_due(std::time::Instant::now()) {
+            app.handle_app_event(crate::app::AppEvent::WorkspaceRead {
+                cwd,
+                git: Ok(Some(crate::model::Workspace {
+                    branch: Some("feat".into()),
+                    changes: crate::model::Changes::Counted {
+                        files: 3,
+                        lines: Some((120, 8)),
+                        untracked: 1,
+                    },
+                })),
+                took: std::time::Duration::from_millis(5),
+            });
+        }
+        let label = "3 files +120 -8, 1 untracked";
+        let out = render(&app, 120, 24);
+        assert_eq!(out.matches(label).count(), 1, "{out}");
+        assert!(has(&out, "api / feat"), "{out}");
+        app.view = crate::model::View::Repository;
+        let out = render(&app, 120, 24);
+        assert_eq!(out.matches(label).count(), 1, "{out}");
     }
 
     /// The selected session's details sit on one fixed footer line, below

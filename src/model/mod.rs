@@ -14,5 +14,8 @@ pub mod text;
 pub use capability::{Capabilities, Operation, Support};
 pub use key::{IdResolveError, Provider, SessionKey, resolve_key};
 pub use link::{Link, LinkKind, LinkParseError, LinkSource};
-pub use session::{GitInfo, Origin, Runtime, RuntimeHandle, Session, SessionMeta, SessionView, TitleSource};
+pub use session::{
+    Changes, GitInfo, Origin, Runtime, RuntimeHandle, Session, SessionMeta, SessionView, TitleSource,
+    Workspace,
+};
 pub use state::{RuntimeState, View, WorkflowState};

@@ -24,8 +24,8 @@ sources:
 
 # Row shapes
 
-* A card puts the task on its own line and the details under it: state, provider, directory, [links](/model/link.md), age.
-* A compact row sits under a repository heading. The repository is already known, so the branch or worktree name tells rows apart.
+* A card puts the task on its own line, with its [links](/model/link.md) at the end, and the details under it: provider, state, repository and branch, the uncommitted work in the directory (`3 files +120 -8, 2 untracked`, nothing when clean, a `?` when git could not give the whole count; see [Session](/model/session.md)), and age.
+* A compact row sits under a repository heading. The repository is already known, so the branch or worktree name tells rows apart. It has no room for the uncommitted work, so the footer shows it for the selected row.
 
 # Order inside a group
 
