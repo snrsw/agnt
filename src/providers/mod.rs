@@ -144,7 +144,9 @@ pub trait Adapter: Send + Sync {
     async fn attach(&self, key: &SessionKey) -> Result<AttachPlan, AdapterError>;
 
     /// Reopen a saved conversation. Does not imply anything was still running.
-    async fn resume(&self, key: &SessionKey) -> Result<AttachPlan, AdapterError>;
+    /// `cwd` is the session's own directory: the CLI runs there, because
+    /// that is where the conversation is filed and where its tools act.
+    async fn resume(&self, key: &SessionKey, cwd: &Path) -> Result<AttachPlan, AdapterError>;
 
     async fn stop(&self, key: &SessionKey) -> Result<StopResult, AdapterError>;
 

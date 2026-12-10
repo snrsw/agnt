@@ -365,12 +365,12 @@ impl Adapter for ClaudeAdapter {
         })
     }
 
-    async fn resume(&self, key: &SessionKey) -> Result<AttachPlan, AdapterError> {
+    async fn resume(&self, key: &SessionKey, cwd: &Path) -> Result<AttachPlan, AdapterError> {
         let bin = self.bin(Operation::Resume)?;
         Ok(AttachPlan {
             program: bin.to_path_buf(),
             args: vec!["--resume".into(), key.native_session_id.clone()],
-            cwd: None,
+            cwd: Some(cwd.to_path_buf()),
             note: "Reopening the saved conversation. This does not reattach to a run that was already going."
                 .into(),
         })
@@ -576,11 +576,13 @@ mod tests {
     async fn resume_uses_the_conversation_uuid_not_the_short_handle() {
         let a = ClaudeAdapter::with_binary("/usr/bin/true");
         let key = SessionKey::new(Provider::Claude, "5175105c-ec25-4624-a2f9-9addbe8d6ec3");
-        let plan = a.resume(&key).await.unwrap();
+        let plan = a.resume(&key, Path::new("/Users/me/src/reed")).await.unwrap();
         assert_eq!(
             plan.args,
             vec!["--resume", "5175105c-ec25-4624-a2f9-9addbe8d6ec3"]
         );
+        // Claude files conversations by project directory, so it must run there.
+        assert_eq!(plan.cwd.as_deref(), Some(Path::new("/Users/me/src/reed")));
     }
 
     #[tokio::test]

@@ -1,5 +1,8 @@
 # Update Log
 
+## 2026-12-10
+* **Update**: [Attach and resume](/operations/attach-and-resume.md) now runs resume in the session's own directory instead of agnt's, and names a directory that no longer exists instead of failing as if the CLI were missing.
+
 ## 2026-12-07
 * **Update**: The `Ctrl+X` row menu is gone. `Delete` (or `Backspace`) on an empty prompt, then Enter, deletes the selected session. Hiding is CLI-only (`agnt hide` / `agnt restore`), and the list can no longer set the workflow state or add a link. Touches [Prompt](/ui/prompt.md), [Hide and delete](/operations/hide-and-delete.md), [Workflow state](/model/workflow-state.md), [Link](/model/link.md).
 * **Update**: [Prompt](/ui/prompt.md) now says a click on a row selects that session and the mouse wheel moves the selection.
