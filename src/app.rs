@@ -19,9 +19,7 @@ use crate::model::{
     Origin, Provider, Runtime, RuntimeState, Session, SessionKey, SessionMeta, SessionView, View,
     session::sort_views,
 };
-use crate::providers::{
-    Adapter, AdapterError, AttachPlan, Discovery, RuntimeUpdate, StartOutcome, StartRequest,
-};
+use crate::providers::{Adapter, AdapterError, AttachPlan, Discovery, StartOutcome, StartRequest};
 use crate::shell::{self, PtyShell};
 use crate::storage::{self, CacheStore, MetadataStore, Paths};
 use crate::terminal::{self, InputGate, TerminalGuard};
@@ -34,10 +32,6 @@ pub enum AppEvent {
     Discovered {
         provider: Provider,
         result: Result<Discovery, AdapterError>,
-    },
-    Observed {
-        provider: Provider,
-        result: Result<Vec<RuntimeUpdate>, AdapterError>,
     },
     RefreshDone,
     Previewed {
@@ -317,6 +311,12 @@ pub struct App {
     /// A refresh was asked for while one was in flight. Its answer may predate
     /// whatever prompted the ask, so another runs when it finishes.
     refresh_queued: bool,
+    /// The refresh in flight was started by the timer, not by the user or
+    /// by something agnt did. It is not announced in the header, which would
+    /// otherwise blink every few seconds, and does not rewrite the cache.
+    refresh_quiet: bool,
+    /// When the last refresh finished, for spacing the timer's refreshes.
+    last_refresh_done: Option<Instant>,
     pub cache_saved_at: Option<DateTime<Utc>>,
     pub should_quit: bool,
     /// Keys a preview has already been requested for, so a slow or empty
@@ -327,6 +327,16 @@ pub struct App {
     /// The session whose turns were last asked for, so each selection reads
     /// its transcript once.
     conversation_asked: Option<SessionKey>,
+    /// The selected session's state when its conversation was last asked
+    /// for. A refresh that changes it reads the conversation again, so the
+    /// turn a session wrote as it finished is not missed.
+    conversation_state: Option<RuntimeState>,
+    /// The session whose conversation is being read. Another read of it
+    /// waits for this one, so replies cannot land out of order.
+    conversation_reading: Option<SessionKey>,
+    /// Sessions deleted while a refresh was in flight. Its listing may have
+    /// been taken before the delete, so it must not bring them back.
+    deleted_during_refresh: BTreeSet<SessionKey>,
     /// The new-session prompt, always live. Typing goes here in task mode.
     pub draft: NewSession,
     /// Whether the text area is taking a task or a `cd`.
@@ -387,11 +397,16 @@ impl App {
             refreshing: false,
             refresh_started_at: None,
             refresh_queued: false,
+            refresh_quiet: false,
+            last_refresh_done: None,
             cache_saved_at,
             should_quit: false,
             preview_requested: BTreeSet::new(),
             conversations: BTreeMap::new(),
             conversation_asked: None,
+            conversation_state: None,
+            conversation_reading: None,
+            deleted_during_refresh: BTreeSet::new(),
             draft: NewSession::new(Provider::Claude),
             input_mode: InputMode::default(),
             shell_cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
@@ -597,13 +612,31 @@ impl App {
     /// Keep the selection on the same key when rows change; fall back to the
     /// first row when it disappeared.
     fn ensure_selection(&mut self) {
+        self.ensure_selection_near(&[]);
+    }
+
+    /// As [`Self::ensure_selection`], but when the selected row disappeared,
+    /// take the nearest row that was below it in `before` (the order the user
+    /// last saw), or above it at the end. A refresh the user did not ask for
+    /// must not throw the cursor back to the top of the list.
+    fn ensure_selection_near(&mut self, before: &[SessionKey]) {
         let keys = self.session_keys_in_order();
-        if let Some(sel) = &self.selected
-            && keys.contains(sel)
-        {
+        let Some(sel) = &self.selected else {
+            self.selected = keys.first().cloned();
+            return;
+        };
+        if keys.contains(sel) {
             return;
         }
-        self.selected = keys.first().cloned();
+        let neighbour = before.iter().position(|k| k == sel).and_then(|i| {
+            let (above, below) = (&before[..i], &before[i + 1..]);
+            below
+                .iter()
+                .chain(above.iter().rev())
+                .find(|k| keys.contains(k))
+                .cloned()
+        });
+        self.selected = neighbour.or_else(|| keys.first().cloned());
     }
 
     /// Move the cursor, wrapping at both ends: past the last row is the first.
@@ -640,6 +673,9 @@ impl App {
                             .cloned()
                     });
                 }
+                if self.refreshing {
+                    self.deleted_during_refresh.insert(key.clone());
+                }
                 self.sessions.remove(&key);
                 self.metas.remove(&key);
                 let forgot = match &self.metadata_error {
@@ -659,11 +695,14 @@ impl App {
 
     pub fn apply_discovery(&mut self, provider: Provider, result: Result<Discovery, AdapterError>) {
         let now = Utc::now();
+        let before = self.session_keys_in_order();
         match result {
             Ok(d) => {
                 let found: BTreeSet<SessionKey> = d.sessions.iter().map(|s| s.key.clone()).collect();
                 for s in d.sessions {
-                    self.sessions.insert(s.key.clone(), s);
+                    if !self.deleted_during_refresh.contains(&s.key) {
+                        self.sessions.insert(s.key.clone(), s);
+                    }
                 }
                 let missing: Vec<SessionKey> = self
                     .sessions
@@ -707,7 +746,7 @@ impl App {
                 );
             }
         }
-        self.ensure_selection();
+        self.ensure_selection_near(&before);
     }
 
     fn is_newer_than_refresh(&self, key: &SessionKey) -> bool {
@@ -717,35 +756,6 @@ impl App {
         ) {
             (Some(asked), Some(observed)) => observed > asked,
             _ => false,
-        }
-    }
-
-    /// Apply state updates, ignoring any older than the current observation.
-    pub fn apply_updates(&mut self, provider: Provider, result: Result<Vec<RuntimeUpdate>, AdapterError>) {
-        match result {
-            Ok(updates) => {
-                for u in updates {
-                    if let Some(s) = self.sessions.get_mut(&u.key)
-                        && !is_older(&u.runtime, &s.runtime)
-                    {
-                        s.runtime = u.runtime;
-                    }
-                }
-            }
-            Err(e) if e.is_unsupported() => {}
-            Err(e) => {
-                for s in self.sessions.values_mut().filter(|s| s.key.provider == provider) {
-                    s.runtime.mark_stale(format!("state update failed: {e}"));
-                }
-                self.provider_status.insert(
-                    provider,
-                    ProviderStatus {
-                        ok: false,
-                        note: e.to_string(),
-                        at: Utc::now(),
-                    },
-                );
-            }
         }
     }
 
@@ -784,11 +794,66 @@ impl App {
     pub fn begin_refresh(&mut self) -> bool {
         if self.refreshing {
             self.refresh_queued = true;
+            // Someone is waiting on the queued one: say so.
+            self.refresh_quiet = false;
             return false;
         }
         self.refreshing = true;
+        self.refresh_quiet = false;
         self.refresh_started_at = Some(Utc::now());
         true
+    }
+
+    /// Claim the refresh slot for the timer. Unlike [`Self::begin_refresh`],
+    /// nothing is queued when a refresh is in flight: that one will do.
+    pub fn begin_quiet_refresh(&mut self) -> bool {
+        if self.refreshing {
+            return false;
+        }
+        self.begin_refresh();
+        self.refresh_quiet = true;
+        true
+    }
+
+    /// Whether a refresh the user or an operation asked for is running. The
+    /// timer's refreshes are not announced.
+    pub fn refresh_announced(&self) -> bool {
+        self.refreshing && !self.refresh_quiet
+    }
+
+    /// When the timer should refresh next, or `None` while a refresh is in
+    /// flight. Often while a session is working or waiting, since that is
+    /// when one can start waiting on the user; rarely otherwise (an idle
+    /// session does not change by itself), to pick up sessions started
+    /// outside agnt.
+    pub fn next_auto_refresh(&self) -> Option<Instant> {
+        if self.refreshing {
+            return None;
+        }
+        // A failed listing marks rows unconfirmed. One that was working or
+        // waiting until recently still counts, so a failed poll does not
+        // slow the timer; a listing that keeps failing does, once the last
+        // confirmation is older than UNCONFIRMED_STILL_ACTIVE.
+        let recent = Utc::now() - UNCONFIRMED_STILL_ACTIVE;
+        let active = self.sessions.values().any(|s| {
+            let rt = &s.runtime;
+            let state = match rt.state {
+                RuntimeState::Unknown if rt.observed_at.is_some_and(|at| at > recent) => {
+                    rt.last_known_state.unwrap_or(RuntimeState::Unknown)
+                }
+                state => state,
+            };
+            state.is_active() && !self.metas.get(&s.key).is_some_and(|m| m.is_hidden())
+        });
+        let interval = if active {
+            AUTO_REFRESH_ACTIVE
+        } else {
+            AUTO_REFRESH_QUIET
+        };
+        Some(
+            self.last_refresh_done
+                .map_or_else(Instant::now, |done| done + interval),
+        )
     }
 
     /// Whether a session agnt started has not been confirmed by its provider
@@ -914,10 +979,13 @@ impl App {
     /// The selected session's key, once each time the selection changes to it.
     pub fn take_conversation_request(&mut self) -> Option<SessionKey> {
         let key = self.selected.clone()?;
-        if self.conversation_asked.as_ref() == Some(&key) {
+        if self.conversation_asked.as_ref() == Some(&key) || self.conversation_reading.as_ref() == Some(&key)
+        {
             return None;
         }
+        self.conversation_reading = Some(key.clone());
         self.conversation_asked = Some(key.clone());
+        self.conversation_state = self.sessions.get(&key).map(|s| s.runtime.state);
         Some(key)
     }
 
@@ -1343,12 +1411,33 @@ impl App {
         match event {
             AppEvent::Discovered { provider, result } => {
                 self.apply_discovery(provider, result);
-                let _ = self.save_cache();
+                // The cache only has to be close enough to draw the next
+                // start from; the timer's refreshes need not fsync it, and
+                // quitting saves it anyway.
+                if !self.refresh_quiet {
+                    let _ = self.save_cache();
+                }
             }
-            AppEvent::Observed { provider, result } => self.apply_updates(provider, result),
             AppEvent::RefreshDone => {
+                let announced = !self.refresh_quiet;
+                self.deleted_during_refresh.clear();
                 self.refreshing = false;
+                self.refresh_quiet = false;
                 self.refresh_started_at = None;
+                self.last_refresh_done = Some(Instant::now());
+                // Read the selected conversation again when it may have
+                // grown: the session is working, its state changed since the
+                // last read (the turn written on finishing or on starting to
+                // wait), or the user or an operation asked for this refresh,
+                // as on return from an attached CLI. A timer refresh leaves a
+                // waiting or idle session's file alone.
+                if self.selected_view().is_some_and(|v| {
+                    announced
+                        || matches!(v.state(), RuntimeState::Starting | RuntimeState::Running)
+                        || Some(v.state()) != self.conversation_state
+                }) {
+                    self.conversation_asked = None;
+                }
             }
             AppEvent::Previewed { key, result } => {
                 // A failed or unsupported preview leaves the row alone; the
@@ -1360,8 +1449,19 @@ impl App {
                 }
             }
             AppEvent::Conversed { key, result } => {
-                // A failed read leaves the panel empty, as for a missing file.
-                self.conversations.insert(key, result.unwrap_or_default());
+                if self.conversation_reading.as_ref() == Some(&key) {
+                    self.conversation_reading = None;
+                }
+                match result {
+                    Ok(turns) => {
+                        self.conversations.insert(key, turns);
+                    }
+                    // A failed read leaves the panel empty, as for a missing file,
+                    // but a failed re-read keeps the turns already shown.
+                    Err(_) => {
+                        self.conversations.entry(key).or_default();
+                    }
+                }
             }
             AppEvent::Started {
                 provider,
@@ -1372,13 +1472,6 @@ impl App {
             // The shell drew; the next frame picks the screen up.
             AppEvent::ShellDrew => {}
         }
-    }
-}
-
-fn is_older(candidate: &Runtime, current: &Runtime) -> bool {
-    match (candidate.observed_at, current.observed_at) {
-        (Some(new), Some(cur)) => new < cur,
-        _ => false,
     }
 }
 
@@ -1431,37 +1524,38 @@ fn spawn_adapter_call<Fut>(
     });
 }
 
+/// Ask each provider for its sessions. Discovery carries every session's
+/// runtime state, so a refresh does not also call `observe`: for Claude that
+/// ran `claude agents --json` twice more, for the same answer.
 fn spawn_refresh(app: &mut App, adapters: &[Arc<dyn Adapter>], tx: mpsc::Sender<AppEvent>) {
-    if !app.begin_refresh() {
-        return;
+    if app.begin_refresh() {
+        spawn_discovery(adapters, tx);
     }
-    let keys_by_provider: BTreeMap<Provider, Vec<SessionKey>> =
-        app.sessions.keys().fold(BTreeMap::new(), |mut m, k| {
-            m.entry(k.provider).or_default().push(k.clone());
-            m
-        });
+}
+
+fn spawn_discovery(adapters: &[Arc<dyn Adapter>], tx: mpsc::Sender<AppEvent>) {
     let adapters: Vec<Arc<dyn Adapter>> = adapters.to_vec();
     tokio::spawn(async move {
         let mut set = JoinSet::new();
         for adapter in adapters {
             let tx = tx.clone();
-            let keys = keys_by_provider
-                .get(&adapter.provider())
-                .cloned()
-                .unwrap_or_default();
             set.spawn(async move {
                 let provider = adapter.provider();
                 let result = adapter.discover().await;
                 let _ = tx.send(AppEvent::Discovered { provider, result }).await;
-                if !keys.is_empty() {
-                    let result = adapter.observe(&keys).await;
-                    let _ = tx.send(AppEvent::Observed { provider, result }).await;
-                }
             });
         }
         while set.join_next().await.is_some() {}
         let _ = tx.send(AppEvent::RefreshDone).await;
     });
+}
+
+/// The timer's refresh: only the providers that can see a session's state
+/// change, and without announcing itself.
+fn spawn_auto_refresh(app: &mut App, adapters: &[Arc<dyn Adapter>], tx: mpsc::Sender<AppEvent>) {
+    if !adapters.is_empty() && app.begin_quiet_refresh() {
+        spawn_discovery(adapters, tx);
+    }
 }
 
 /// Start the embedded shell, sized to the text area it will be drawn in.
@@ -1484,6 +1578,16 @@ fn start_shell(
     });
     Ok(())
 }
+
+/// How often the timer refreshes while some session is working or waiting,
+/// and while none is. Such a session can start waiting on the user at any
+/// moment; otherwise the list only changes when something is started
+/// elsewhere.
+const AUTO_REFRESH_ACTIVE: Duration = Duration::from_secs(5);
+const AUTO_REFRESH_QUIET: Duration = Duration::from_secs(30);
+/// How long a row a failed listing left unconfirmed keeps the timer at the
+/// active interval.
+const UNCONFIRMED_STILL_ACTIVE: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
 
 /// How often the list asks again while a session it started is unconfirmed.
 const STARTING_POLL: std::time::Duration = std::time::Duration::from_secs(2);
@@ -1512,6 +1616,16 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
     let mut starting_poll = tokio::time::interval(STARTING_POLL);
     starting_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    // Without a timer the list only changed on Ctrl+R, so a session that
+    // started waiting on the user stayed out of "needs you". Only providers
+    // that can observe state are polled: Codex reads saved history, which a
+    // timer would rescan without learning anything new.
+    let mut polled = Vec::new();
+    for adapter in &adapters {
+        if adapter.capabilities().await.observe.is_supported() {
+            polled.push(adapter.clone());
+        }
+    }
     let mut effects: Vec<Effect> = Vec::new();
     loop {
         // Both of these are properties of the frame about to be drawn: the
@@ -1544,6 +1658,10 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
             });
         }
 
+        // Recomputed each turn, so a session that starts working shortens the
+        // wait at once. No timer at all when nothing can be polled.
+        let auto_due = app.next_auto_refresh().filter(|_| !polled.is_empty());
+
         tokio::select! {
             Some(ev) = in_rx.recv() => {
                 effects.extend(app.handle_event(ev));
@@ -1559,6 +1677,9 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
             }
             _ = starting_poll.tick(), if app.has_starting() && !app.refreshing => {
                 effects.push(Effect::Refresh);
+            }
+            _ = tokio::time::sleep_until(auto_due.unwrap_or_else(Instant::now).into()), if auto_due.is_some() => {
+                spawn_auto_refresh(&mut app, &polled, ev_tx.clone());
             }
             else => break,
         }
@@ -1781,29 +1902,6 @@ mod tests {
         );
         assert_eq!(app.session_count(), 2);
         assert!(app.sessions.contains_key(&SessionKey::new(Provider::Codex, "c")));
-    }
-
-    #[test]
-    fn older_observation_does_not_overwrite_newer() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = app_with(&dir, vec![]);
-        let now = Utc::now();
-        let mut s = session(Provider::Codex, "a", RuntimeState::WaitingApproval);
-        s.runtime.observed_at = Some(now);
-        app.apply_discovery(Provider::Codex, Ok(discovery(vec![s], true)));
-        let old = RuntimeUpdate {
-            key: SessionKey::new(Provider::Codex, "a"),
-            runtime: Runtime::observed(
-                RuntimeState::Idle,
-                "stale event",
-                now - chrono::Duration::seconds(30),
-            ),
-        };
-        app.apply_updates(Provider::Codex, Ok(vec![old]));
-        assert_eq!(
-            app.selected_view().unwrap().state(),
-            RuntimeState::WaitingApproval
-        );
     }
 
     #[test]
@@ -2840,6 +2938,255 @@ mod tests {
             })),
         );
         key
+    }
+
+    /// The timer refreshes often while something is live, rarely while
+    /// nothing is, and never on top of a refresh in flight.
+    #[test]
+    fn the_timer_refreshes_often_while_a_session_is_working_or_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![]);
+        let list = |app: &mut App, state| {
+            app.apply_discovery(
+                Provider::Claude,
+                Ok(discovery(vec![session(Provider::Claude, "a", state)], true)),
+            )
+        };
+        list(&mut app, RuntimeState::Running);
+        let before = Instant::now();
+        let first = app.next_auto_refresh().unwrap();
+        assert!(
+            first >= before && first <= Instant::now(),
+            "nothing refreshed yet: due now"
+        );
+
+        let now = Instant::now();
+        app.last_refresh_done = Some(now);
+        assert_eq!(app.next_auto_refresh(), Some(now + AUTO_REFRESH_ACTIVE));
+        list(&mut app, RuntimeState::WaitingInput);
+        assert_eq!(app.next_auto_refresh(), Some(now + AUTO_REFRESH_ACTIVE));
+
+        // One failed poll leaves the rows unconfirmed, not the timer slower.
+        app.apply_discovery(
+            Provider::Claude,
+            Err(AdapterError::CliMissing {
+                binary: "claude".into(),
+            }),
+        );
+        assert_eq!(app.next_auto_refresh(), Some(now + AUTO_REFRESH_ACTIVE));
+
+        // Idle has finished its turn and does not change by itself.
+        list(&mut app, RuntimeState::Idle);
+        assert_eq!(app.next_auto_refresh(), Some(now + AUTO_REFRESH_QUIET));
+        list(&mut app, RuntimeState::Stopped);
+        assert_eq!(app.next_auto_refresh(), Some(now + AUTO_REFRESH_QUIET));
+
+        assert!(app.begin_refresh());
+        assert_eq!(app.next_auto_refresh(), None, "never while one is in flight");
+    }
+
+    #[test]
+    fn only_an_announced_refresh_saves_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![]);
+        let cached = || {
+            CacheStore::new(&Paths::at(dir.path()))
+                .load()
+                .unwrap()
+                .sessions
+                .len()
+        };
+        let found = || AppEvent::Discovered {
+            provider: Provider::Claude,
+            result: Ok(discovery(
+                vec![session(Provider::Claude, "a", RuntimeState::Running)],
+                true,
+            )),
+        };
+
+        assert!(app.begin_quiet_refresh());
+        app.absorb(found());
+        assert_eq!(cached(), 0, "the timer's refresh does not write");
+        app.absorb(AppEvent::RefreshDone);
+
+        assert!(app.begin_refresh());
+        app.absorb(found());
+        assert_eq!(cached(), 1, "an announced refresh does");
+    }
+
+    #[test]
+    fn a_refresh_that_drops_the_selected_row_selects_its_neighbour() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![]);
+        let all = ["a", "b", "c", "d"];
+        let list = |app: &mut App, ids: &[&str]| {
+            let rows = ids
+                .iter()
+                .map(|id| session(Provider::Claude, id, RuntimeState::Running))
+                .collect();
+            app.apply_discovery(Provider::Claude, Ok(discovery(rows, true)));
+        };
+        list(&mut app, &all);
+        let order = app.session_keys_in_order();
+        app.selected = Some(order[1].clone());
+
+        let remaining: Vec<&str> = all
+            .iter()
+            .copied()
+            .filter(|id| *id != order[1].native_session_id)
+            .collect();
+        list(&mut app, &remaining);
+        assert_eq!(
+            app.selected.as_ref(),
+            Some(&order[2]),
+            "the row below takes its place"
+        );
+
+        app.selected = Some(order[3].clone());
+        let remaining: Vec<&str> = remaining
+            .into_iter()
+            .filter(|id| *id != order[3].native_session_id)
+            .collect();
+        list(&mut app, &remaining);
+        assert_eq!(
+            app.selected.as_ref(),
+            Some(&order[2]),
+            "the row above, at the end"
+        );
+    }
+
+    #[test]
+    fn a_failed_reread_keeps_the_conversation_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![]);
+        let key = SessionKey::new(Provider::Claude, "a");
+        let turns = vec![Turn {
+            role: crate::transcript::Role::User,
+            text: "hi".into(),
+        }];
+        let failed = || {
+            Err(AdapterError::CliMissing {
+                binary: "claude".into(),
+            })
+        };
+        app.absorb(AppEvent::Conversed {
+            key: key.clone(),
+            result: failed(),
+        });
+        assert_eq!(
+            app.conversations.get(&key),
+            Some(&vec![]),
+            "first read failed: empty"
+        );
+
+        app.absorb(AppEvent::Conversed {
+            key: key.clone(),
+            result: Ok(turns.clone()),
+        });
+        app.absorb(AppEvent::Conversed {
+            key: key.clone(),
+            result: failed(),
+        });
+        assert_eq!(app.conversations.get(&key), Some(&turns));
+    }
+
+    /// A quiet refresh stops being quiet when the user asks for one on top
+    /// of it, and every refresh ends unannounced.
+    #[test]
+    fn a_refresh_asked_for_during_a_quiet_one_is_announced() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![]);
+        assert!(app.begin_quiet_refresh());
+        assert!(!app.refresh_announced());
+        assert!(!app.begin_quiet_refresh(), "the timer does not queue");
+        assert!(!app.refresh_queued);
+        assert!(!app.begin_refresh());
+        assert!(app.refresh_announced(), "someone is waiting on the queued one");
+        app.absorb(AppEvent::RefreshDone);
+        assert!(!app.refresh_quiet);
+        assert!(app.last_refresh_done.is_some());
+    }
+
+    /// The conversation pane follows a live session: each refresh reads the
+    /// selected one again. A stopped one is read once.
+    #[test]
+    fn refreshes_reread_the_conversation_when_it_may_have_grown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![]);
+        let key = SessionKey::new(Provider::Claude, "a");
+        let list = |app: &mut App, state| {
+            app.apply_discovery(
+                Provider::Claude,
+                Ok(discovery(vec![session(Provider::Claude, "a", state)], true)),
+            )
+        };
+        // Answer the read in flight, as the event loop would.
+        let read = |app: &mut App| {
+            let asked = app.take_conversation_request();
+            if let Some(k) = &asked {
+                app.absorb(AppEvent::Conversed {
+                    key: k.clone(),
+                    result: Ok(vec![]),
+                });
+            }
+            asked.is_some()
+        };
+        let timer = |app: &mut App, state| {
+            assert!(app.begin_quiet_refresh());
+            list(app, state);
+            app.absorb(AppEvent::RefreshDone);
+        };
+
+        list(&mut app, RuntimeState::Running);
+        assert_eq!(app.take_conversation_request(), Some(key.clone()));
+        timer(&mut app, RuntimeState::Running);
+        assert!(
+            app.take_conversation_request().is_none(),
+            "one read of a key at a time"
+        );
+        app.absorb(AppEvent::Conversed {
+            key: key.clone(),
+            result: Ok(vec![]),
+        });
+        assert!(read(&mut app), "the refresh's read goes once the first lands");
+
+        timer(&mut app, RuntimeState::Running);
+        assert!(read(&mut app), "a working session is still writing");
+
+        timer(&mut app, RuntimeState::WaitingInput);
+        assert!(read(&mut app), "the turn written on starting to wait");
+        timer(&mut app, RuntimeState::WaitingInput);
+        assert!(!read(&mut app), "waiting does not write");
+
+        timer(&mut app, RuntimeState::Idle);
+        assert!(read(&mut app), "the turn written on finishing");
+        timer(&mut app, RuntimeState::Idle);
+        assert!(!read(&mut app), "idle does not change by itself");
+
+        // Ctrl+R, or the return from an attached CLI, always reads it.
+        assert!(app.begin_refresh());
+        list(&mut app, RuntimeState::Idle);
+        app.absorb(AppEvent::RefreshDone);
+        assert!(read(&mut app));
+    }
+
+    #[test]
+    fn a_listing_taken_before_a_delete_does_not_bring_the_row_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![]);
+        let key = SessionKey::new(Provider::Claude, "a");
+        let listed = || discovery(vec![session(Provider::Claude, "a", RuntimeState::Running)], true);
+        app.apply_discovery(Provider::Claude, Ok(listed()));
+
+        assert!(app.begin_quiet_refresh());
+        app.apply_deleted(key.clone(), Ok(()));
+        app.apply_discovery(Provider::Claude, Ok(listed()));
+        assert!(!app.sessions.contains_key(&key));
+        app.absorb(AppEvent::RefreshDone);
+
+        // A later listing is believed.
+        app.apply_discovery(Provider::Claude, Ok(listed()));
+        assert!(app.sessions.contains_key(&key));
     }
 
     /// The listing that confirms a started session replaces Starting with

@@ -6,6 +6,9 @@ resource: https://github.com/snrsw/agnt/blob/main/src/model/state.rs
 tags: [ui]
 generated: { by: claude-opus-5-5, at: 2026-10-18T00:00:00Z }
 sources:
+  - id: app-rs
+    resource: https://github.com/snrsw/agnt/blob/main/src/app.rs
+    title: src/app.rs
   - id: state-rs
     resource: https://github.com/snrsw/agnt/blob/main/src/model/state.rs
     title: src/model/state.rs
@@ -28,8 +31,13 @@ sources:
 
 Rows sort by the group's rank, then by most recent activity, then by [session key](/model/session-key.md) for a stable order.
 
+# Keeping it current
+
+**The list refreshes itself, so a session that starts waiting on you moves into "needs you" without `Ctrl+R`.**[^app-rs] It asks every 5 seconds while any shown session is working or waiting on you, and every 30 seconds otherwise; an idle session has finished its turn and does not change by itself. A row that a failed listing left unconfirmed counts by its last known state for a minute, so a failed poll does not slow the timer but a listing that keeps failing does. Only providers that can observe a session's state are asked on the timer ([Claude Code](/providers/claude-code.md)); [Codex](/providers/codex.md) rows are read from saved history and change only on a full refresh. The header says "refreshing" only for a refresh the user or an operation asked for, not for the timer's. When a refresh drops the selected row, the row below it is selected, or the one above at the end, so the cursor does not jump to the top. A listing taken before a delete finished does not bring the deleted row back.
+
 # What is folded away
 
 History rows (stopped, or unknown and only in saved history; see [Origin](/model/origin.md)) are folded away, and hidden rows are left out. `Ctrl+O` shows both, and pressing it again folds them away again. `Ctrl+F` searches titles, paths, IDs, and links.
 
+[^app-rs]: src/app.rs
 [^state-rs]: src/model/state.rs

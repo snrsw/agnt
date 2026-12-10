@@ -24,7 +24,7 @@ The core and the TUI work only with the shared [Session](/model/session.md) mode
 |---|---|
 | `capabilities` | Which operations work on this machine, and why not; see [Capabilities](/providers/capabilities.md) |
 | `discover` | List sessions, with a note on what the listing covers |
-| `observe` | Refresh [runtime state](/model/runtime-state.md) for given keys |
+| `observe` | Refresh [runtime state](/model/runtime-state.md) for given keys. The list does not call it, because `discover` already returns each session's state; supporting it is what puts a provider on the list's refresh timer ([Views](/ui/views.md)) |
 | `preview` | A short excerpt for the row |
 | `conversation` | Recent turns for the [conversation pane](/ui/conversation-pane.md) |
 | `start` | Begin a new session; see [Start](/operations/start.md) |

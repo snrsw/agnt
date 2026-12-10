@@ -12,6 +12,9 @@ sources:
   - id: markdown-rs
     resource: https://github.com/snrsw/agnt/blob/main/src/ui/markdown.rs
     title: src/ui/markdown.rs
+  - id: app-rs
+    resource: https://github.com/snrsw/agnt/blob/main/src/app.rs
+    title: src/app.rs
   - id: adr-0001
     resource: https://github.com/snrsw/agnt/blob/main/docs/adr/0001-architecture.md
     title: "ADR-0001, D7"
@@ -20,6 +23,8 @@ sources:
 # What it shows
 
 Beside the list, the pane shows the last 40 user and assistant turns of the selected [session](/model/session.md). It is read-only; to reply, [attach or resume](/operations/attach-and-resume.md).
+
+The turns are read when the session is selected. They are read again after a refresh of the list when they may have grown: the session is working, its state changed since the last read (the turn it wrote on finishing or on starting to wait for you), or the refresh was asked for, by `Ctrl+R` or on return from an attached CLI. The timer's refreshes leave a waiting or idle session's file alone. One read of a session runs at a time, and a re-read that fails keeps the turns already shown.[^app-rs]
 
 # How a turn is drawn
 
@@ -50,3 +55,4 @@ A session that moved into a worktree keeps its file under another project direct
 [^transcript-rs]: src/transcript.rs
 [^markdown-rs]: src/ui/markdown.rs
 [^adr-0001]: ADR-0001, D7
+[^app-rs]: src/app.rs
