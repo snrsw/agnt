@@ -247,6 +247,8 @@ pub enum Effect {
     RunPlan(Box<AttachPlan>),
     /// Read these directories of live sessions with git.
     ReadWorkspaces(Vec<PathBuf>),
+    /// Tell the terminal that sessions have started waiting on the user.
+    Notify(String),
     Quit,
 }
 
@@ -348,6 +350,12 @@ pub struct App {
     /// Sessions deleted while a refresh was in flight. Its listing may have
     /// been taken before the delete, so it must not bring them back.
     deleted_during_refresh: BTreeSet<SessionKey>,
+    /// Whether each session's last state a listing reported in this run was
+    /// waiting on the user. A session that moves from not waiting to waiting
+    /// is news; one first seen waiting, as when agnt starts, is not.
+    waiting: BTreeMap<SessionKey, bool>,
+    /// Sessions that started waiting on the user since the last notice.
+    started_waiting: Vec<SessionKey>,
     /// The new-session prompt, always live. Typing goes here in task mode.
     pub draft: NewSession,
     /// Whether the text area is taking a task or a `cd`.
@@ -423,6 +431,8 @@ impl App {
             conversation_state: None,
             conversation_reading: None,
             deleted_during_refresh: BTreeSet::new(),
+            waiting: BTreeMap::new(),
+            started_waiting: Vec::new(),
             draft: NewSession::new(Provider::Claude),
             input_mode: InputMode::default(),
             shell_cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
@@ -718,6 +728,7 @@ impl App {
                 let found: BTreeSet<SessionKey> = d.sessions.iter().map(|s| s.key.clone()).collect();
                 for s in d.sessions {
                     if !self.deleted_during_refresh.contains(&s.key) {
+                        self.note_waiting(&s);
                         self.sessions.insert(s.key.clone(), s);
                     }
                 }
@@ -735,6 +746,7 @@ impl App {
                     }
                     if d.complete {
                         self.sessions.remove(&k);
+                        self.waiting.remove(&k);
                     } else if let Some(s) = self.sessions.get_mut(&k) {
                         s.runtime.mark_stale("not in the latest discovery result");
                     }
@@ -764,6 +776,43 @@ impl App {
             }
         }
         self.ensure_selection_near(&before);
+    }
+
+    /// Record whether `s` waits on the user, and whether that is new. An
+    /// unknown state says neither, so it leaves the record as it was.
+    fn note_waiting(&mut self, s: &Session) {
+        let now = match s.runtime.state {
+            RuntimeState::Unknown => return,
+            RuntimeState::WaitingApproval | RuntimeState::WaitingInput => true,
+            _ => false,
+        };
+        let hidden = self.metas.get(&s.key).is_some_and(|m| m.is_hidden());
+        if self.waiting.insert(s.key.clone(), now) == Some(false) && now && !hidden {
+            self.started_waiting.push(s.key.clone());
+        }
+    }
+
+    /// The user is about to work in this session, so its next wait is theirs
+    /// to see, not news.
+    pub fn forget_waiting(&mut self, key: &SessionKey) {
+        self.waiting.remove(key);
+    }
+
+    /// What to tell the terminal about sessions that started waiting on the
+    /// user, if any did: the session's title, or how many.
+    fn waiting_notice(&mut self) -> Option<String> {
+        let keys = std::mem::take(&mut self.started_waiting);
+        match keys.as_slice() {
+            [] => None,
+            [key] => {
+                let title = self.view_of(key).map(|v| v.title().0)?;
+                Some(format!(
+                    "agnt: {} needs you",
+                    crate::model::text::truncate_to_width(&crate::model::text::sanitize(&title), 60)
+                ))
+            }
+            more => Some(format!("agnt: {} sessions need you", more.len())),
+        }
     }
 
     fn is_newer_than_refresh(&self, key: &SessionKey) -> bool {
@@ -1454,6 +1503,7 @@ impl App {
                 effects.push(Effect::ReadWorkspaces(due));
             }
         }
+        effects.extend(self.waiting_notice().map(Effect::Notify));
         effects
     }
 
@@ -1573,6 +1623,28 @@ fn spawn_adapter_call<Fut>(
     tokio::spawn(async move {
         let _ = tx.send(event.await).await;
     });
+}
+
+/// Ring the terminal's bell, which a terminal or tmux turns into a badge, a
+/// sound, or a bounce, and ask it for a desktop notification with OSC 9,
+/// which terminals that do not know it ignore. `AGNT_NOTIFY=off` turns both
+/// off.
+fn notify(text: &str) {
+    use std::io::Write;
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var("AGNT_NOTIFY").is_ok_and(|v| v == "off")) {
+        return;
+    }
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(notice_sequence(text).as_bytes());
+    let _ = out.flush();
+}
+
+/// OSC 9 with `text`, ended by a BEL, then a BEL that rings. Control
+/// characters are dropped here, where the bytes are written, so no text can
+/// end the sequence early or start another.
+fn notice_sequence(text: &str) -> String {
+    format!("\x1b]9;{}\x07\x07", crate::model::text::sanitize(text))
 }
 
 /// Ask each provider for its sessions. Discovery carries every session's
@@ -1756,6 +1828,7 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
                         });
                     }
                 }
+                Effect::Notify(text) => notify(&text),
                 // The effect decides between attach and resume. Re-deriving it
                 // here from the row's state would ignore what the user picked
                 // in the ChooseAction dialog.
@@ -1765,6 +1838,7 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
                         Effect::Resume(key) => (key, false),
                         _ => unreachable!("outer pattern admits only these two"),
                     };
+                    app.forget_waiting(&key);
                     let Some(adapter) = adapter_for(&adapters, key.provider) else {
                         app.mode = Mode::Message(format!("no adapter for {}", key.provider.label()));
                         continue;
@@ -3393,5 +3467,73 @@ mod tests {
         }
         let stopped = app.view_of(&SessionKey::new(Provider::Claude, "c")).unwrap();
         assert_eq!(stopped.changes_label(), "");
+    }
+
+    // ----- telling the user a session waits on them --------------------
+
+    /// What the terminal is told after a listing with these states.
+    fn listed(app: &mut App, states: &[(&str, RuntimeState)]) -> Vec<String> {
+        let sessions = states.iter().map(|(id, st)| at("/srv/p", id, *st)).collect();
+        app.absorb(AppEvent::Discovered {
+            provider: Provider::Claude,
+            result: Ok(discovery(sessions, true)),
+        })
+        .into_iter()
+        .filter_map(|e| match e {
+            Effect::Notify(text) => Some(text),
+            _ => None,
+        })
+        .collect()
+    }
+
+    #[test]
+    fn a_session_that_starts_waiting_is_news_once() {
+        use RuntimeState::*;
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![]);
+        // Waiting when first seen: the list already shows it.
+        assert!(listed(&mut app, &[("a", Running), ("b", WaitingInput)]).is_empty());
+        assert_eq!(
+            listed(&mut app, &[("a", WaitingApproval), ("b", WaitingInput)]),
+            ["agnt: a needs you"]
+        );
+        assert!(listed(&mut app, &[("a", WaitingApproval), ("b", WaitingInput)]).is_empty());
+        // A state nobody could read says nothing either way.
+        assert!(listed(&mut app, &[("a", Unknown), ("b", Idle)]).is_empty());
+        assert_eq!(
+            listed(&mut app, &[("a", WaitingInput), ("b", WaitingInput)]),
+            ["agnt: b needs you"]
+        );
+        // Several at once make one notice.
+        listed(&mut app, &[("a", Running), ("b", Running)]);
+        assert_eq!(
+            listed(&mut app, &[("a", WaitingInput), ("b", WaitingApproval)]),
+            ["agnt: 2 sessions need you"]
+        );
+    }
+
+    #[test]
+    fn hidden_sessions_and_the_one_just_attached_are_not_news() {
+        use RuntimeState::*;
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![]);
+        listed(&mut app, &[("a", Running), ("b", Running)]);
+        let b = SessionKey::new(Provider::Claude, "b");
+        app.metas
+            .entry(b.clone())
+            .or_insert_with(|| SessionMeta::new(b.clone()))
+            .hidden_at = Some(Utc::now());
+        // The user attaches to a; it waits on them when they come back.
+        app.forget_waiting(&SessionKey::new(Provider::Claude, "a"));
+        assert!(listed(&mut app, &[("a", WaitingInput), ("b", WaitingInput)]).is_empty());
+    }
+
+    #[test]
+    fn a_notice_cannot_carry_escape_sequences() {
+        let title = "evil\x1b]0;owned\x07\u{9c}\x1b[2J";
+        assert_eq!(
+            notice_sequence(&format!("agnt: {title} needs you")),
+            "\x1b]9;agnt: evil]0;owned[2J needs you\x07\x07"
+        );
     }
 }
