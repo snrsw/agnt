@@ -63,9 +63,11 @@ pub enum AppEvent {
 }
 
 /// How long Backspace or Delete has to rest after erasing prompt text before
-/// it acts on the selected row. Key repeat runs at tens of milliseconds, so
-/// a held key never gets past it; a deliberate second press does.
-const ERASE_SETTLE: Duration = Duration::from_millis(500);
+/// it acts on the selected row. It has to outlast the delay before a held
+/// key starts repeating, not just the repeat rate: holding the key on the
+/// last character erases it with the press, and the first repeat follows
+/// after that delay (about 500 to 660 ms by default on common systems).
+const ERASE_SETTLE: Duration = Duration::from_millis(1200);
 
 /// How many turns the conversation panel keeps; more than fit on screen.
 const CONVERSATION_TURNS: usize = 40;
@@ -627,10 +629,8 @@ impl App {
     pub fn apply_deleted(&mut self, key: SessionKey, result: Result<(), AdapterError>) {
         match result {
             Ok(()) => {
-                // Stay where the user was: the next row takes the deleted
-                // one's place, or the previous one at the end of the list.
-                // Jumping to the top would put a different session under a
-                // second Delete then Enter.
+                // Keep the user's place in the list: the next row takes the
+                // deleted one's place, or the previous one at the end.
                 if self.selected.as_ref() == Some(&key) {
                     let order = self.session_keys_in_order();
                     self.selected = order.iter().position(|k| k == &key).and_then(|i| {
@@ -1045,7 +1045,9 @@ impl App {
             // Every dialog confirms with Enter and backs out with Esc. A second
             // choice, where there is one, is its first letter.
             Mode::DeleteDialog { key: target, .. } => match key.code {
-                KeyCode::Enter => {
+                // Only a plain Enter: Shift+Enter and the other newline
+                // chords are typing and fall through to the prompt.
+                KeyCode::Enter if key.modifiers.is_empty() => {
                     self.mode = Mode::Normal;
                     vec![Effect::Delete(target)]
                 }
@@ -1905,6 +1907,17 @@ mod tests {
             !effects.iter().any(|e| matches!(e, Effect::Delete(_))),
             "{effects:?}"
         );
+
+        // Shift+Enter is typing too: it breaks the line instead of deleting.
+        app.mode = Mode::Normal;
+        app.draft.clear();
+        app.erase_run = None;
+        app.handle_key(code(KeyCode::Backspace));
+        assert!(matches!(app.mode, Mode::DeleteDialog { .. }));
+        let effects = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.draft.buffer, "\n");
 
         // A paste closes it too.
         app.draft.clear();

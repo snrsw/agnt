@@ -1,7 +1,7 @@
 # Update Log
 
 ## 2026-12-10
-* **Update**: Deleting is harder to trigger by accident. [Prompt](/ui/prompt.md): holding `Backspace` past the last character no longer opens the delete dialog, typing or pasting closes the dialog instead of being dropped, the dialog names the session by title, and the next row is selected after a delete. [Hide and delete](/operations/hide-and-delete.md): `agnt delete` needs `y`/`yes`, cancels on empty input or EOF, and refuses without a terminal unless `--yes` is given.
+* **Update**: Deleting is harder to trigger by accident. [Prompt](/ui/prompt.md): `Backspace` / `Delete` on an empty prompt opens the delete dialog only after resting 1.2 s since it last erased text, so a held key does not run on into it, typing or pasting closes the dialog instead of being dropped, the dialog names the session by title, and the next row is selected after a delete. [Hide and delete](/operations/hide-and-delete.md): `agnt delete` needs `y`/`yes`, cancels on empty input or EOF, and refuses without a terminal unless `--yes` is given.
 * **Update**: [Attach and resume](/operations/attach-and-resume.md) now runs resume in the session's own directory instead of agnt's, and names a directory that no longer exists instead of failing as if the CLI were missing.
 
 ## 2026-12-07
