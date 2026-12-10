@@ -42,7 +42,7 @@ sources:
 | Click a row / mouse wheel | Select that session / move the selection up or down[^app-rs] |
 | `?` on an empty prompt | List every key |
 
-`↑` `↓` stay with the session list, so the caret moves only horizontally.[^readme] `Backspace` counts as Delete because it is the key labelled "delete" on a Mac. Either one opens a dialog first, so backspacing past the last character never deletes a session by itself.[^app-rs]
+`↑` `↓` stay with the session list, so the caret moves only horizontally.[^readme] `Backspace` counts as Delete because it is the key labelled "delete" on a Mac. Either one opens a dialog first, and only after the key has rested for half a second since it last erased text, so holding Backspace past the last character never opens it.[^app-rs] The dialog names the session by its title, agent, state and repository. Typing or pasting closes it and goes to the prompt, so the Enter that ends a task never confirms a delete. After a delete the next row is selected, not the first.[^app-rs]
 
 Telling Shift+Enter from Enter needs the kitty keyboard protocol, which agnt turns on when the terminal supports it and turns off before handing the terminal to an agent's CLI. Where the terminal cannot report it, `Alt+Enter` and `Ctrl+J` break the line instead.[^terminal-rs]
 

@@ -1028,14 +1028,27 @@ fn draw_dialog(frame: &mut Frame, area: Rect, app: &App) {
             ],
         ),
         Mode::DeleteDialog { key, live } => {
-            let mut lines = vec![
-                format!("target: {}", key.qualified()),
+            // Name the session the way the list does, so the user can tell
+            // which one is about to go; the key alone is an opaque ID.
+            let mut lines = match app.view_of(key) {
+                Some(v) => vec![
+                    v.title().0,
+                    format!(
+                        "{} · {} · {}",
+                        key.provider.label(),
+                        v.state_label(),
+                        v.repo()
+                    ),
+                ],
+                None => vec![format!("target: {}", key.qualified())],
+            };
+            lines.push(
                 "Permanently deletes the session through the tool's own CLI. This cannot be undone.".into(),
-            ];
+            );
             if *live {
                 lines.push("It is running: it is stopped first, then deleted.".into());
             }
-            lines.push("Enter: delete   Esc: back".into());
+            lines.push("Enter: delete   Esc: back   (typing goes back to the prompt)".into());
             ("Delete", lines)
         }
         Mode::ChooseAction { key } => (

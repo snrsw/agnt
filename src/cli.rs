@@ -1,5 +1,6 @@
 //! Argument parsing and the non-interactive subcommands.
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -16,6 +17,8 @@ use crate::{git, github, terminal};
 
 /// Exit code for an operation the installed provider does not support.
 pub const EXIT_UNSUPPORTED: u8 = 2;
+/// `agnt delete` without `--yes` where there is no terminal to ask on.
+pub const EXIT_NOT_CONFIRMED: u8 = 3;
 
 const LIST_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -133,12 +136,17 @@ async fn run_command(paths: Paths, cmd: Command) -> anyhow::Result<ExitCode> {
         Command::Delete { id, yes } => {
             let key = resolve(&paths, &id)?;
             if !yes {
-                eprint!(
-                    "Permanently delete {key}? This cannot be undone. Enter to delete, anything else to cancel: "
-                );
+                // Nobody can answer a prompt that is not on a terminal, and an
+                // empty answer is what `< /dev/null` or a closed pipe reads as.
+                // Neither may count as consent to a permanent delete.
+                if !std::io::stdin().is_terminal() {
+                    eprintln!("not deleting {key}: stdin is not a terminal to confirm on; pass --yes");
+                    return Ok(ExitCode::from(EXIT_NOT_CONFIRMED));
+                }
+                eprint!("Permanently delete {key}? This cannot be undone. [y/N] ");
                 let mut answer = String::new();
                 std::io::stdin().read_line(&mut answer)?;
-                if !answer.trim().is_empty() {
+                if !confirms_delete(&answer) {
                     println!("cancelled");
                     return Ok(ExitCode::SUCCESS);
                 }
@@ -181,6 +189,11 @@ fn resolve_in(app: &App, id: &str) -> anyhow::Result<SessionKey> {
             None => Err(e.into()),
         },
     }
+}
+
+/// Only an explicit yes deletes. Empty input, EOF and anything else cancel.
+fn confirms_delete(answer: &str) -> bool {
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 fn unsupported_or_fail(e: AdapterError) -> anyhow::Result<ExitCode> {
@@ -457,4 +470,20 @@ async fn doctor(paths: &Paths) -> anyhow::Result<ExitCode> {
         None => println!("git: not found (branch column stays empty)"),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::confirms_delete;
+
+    #[test]
+    fn only_an_explicit_yes_confirms_a_delete() {
+        for yes in ["y\n", "Y", " yes \n", "YES"] {
+            assert!(confirms_delete(yes), "{yes:?}");
+        }
+        // EOF reads as "", a bare Enter as "\n": neither is consent.
+        for no in ["", "\n", "n", "no", "yep", "delete"] {
+            assert!(!confirms_delete(no), "{no:?}");
+        }
+    }
 }

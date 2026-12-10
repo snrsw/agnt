@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use crossterm::event::{
@@ -60,6 +61,11 @@ pub enum AppEvent {
     /// itself lives behind the shell's own lock, and this only says "redraw".
     ShellDrew,
 }
+
+/// How long Backspace or Delete has to rest after erasing prompt text before
+/// it acts on the selected row. Key repeat runs at tens of milliseconds, so
+/// a held key never gets past it; a deliberate second press does.
+const ERASE_SETTLE: Duration = Duration::from_millis(500);
 
 /// How many turns the conversation panel keeps; more than fit on screen.
 const CONVERSATION_TURNS: usize = 40;
@@ -336,6 +342,11 @@ pub struct App {
     pub list_hits: std::cell::RefCell<Vec<RowHit>>,
     /// Why the shell could not be started, if it could not.
     pub notice: Option<String>,
+    /// When the last key of a run of Backspace / Delete presses that began by
+    /// erasing prompt text landed. Holding the key down repeats it, and the
+    /// repeats must not spill over into deleting the selected session once
+    /// the text is gone. See `ERASE_SETTLE`.
+    erase_run: Option<Instant>,
     store: MetadataStore,
     cache: CacheStore,
 }
@@ -386,6 +397,7 @@ impl App {
             last_cwd_poll: None,
             list_hits: Default::default(),
             notice: None,
+            erase_run: None,
             store,
             cache,
         };
@@ -615,6 +627,19 @@ impl App {
     pub fn apply_deleted(&mut self, key: SessionKey, result: Result<(), AdapterError>) {
         match result {
             Ok(()) => {
+                // Stay where the user was: the next row takes the deleted
+                // one's place, or the previous one at the end of the list.
+                // Jumping to the top would put a different session under a
+                // second Delete then Enter.
+                if self.selected.as_ref() == Some(&key) {
+                    let order = self.session_keys_in_order();
+                    self.selected = order.iter().position(|k| k == &key).and_then(|i| {
+                        order
+                            .get(i + 1)
+                            .or_else(|| i.checked_sub(1).and_then(|j| order.get(j)))
+                            .cloned()
+                    });
+                }
                 self.sessions.remove(&key);
                 self.metas.remove(&key);
                 let forgot = match &self.metadata_error {
@@ -967,6 +992,10 @@ impl App {
     pub fn handle_paste(&mut self, text: &str) {
         // The search line holds one line, so it takes the paste as one.
         let one_line = || text.split(['\r', '\n']).collect::<Vec<_>>().join(" ");
+        // A paste is typing: like a typed key, it closes the delete dialog.
+        if matches!(self.mode, Mode::DeleteDialog { .. }) {
+            self.mode = Mode::Normal;
+        }
         match &mut self.mode {
             Mode::Normal => match self.input_mode {
                 InputMode::Shell => {
@@ -1024,7 +1053,16 @@ impl App {
                     self.mode = Mode::Normal;
                     Vec::new()
                 }
-                _ => Vec::new(),
+                // More of the key that opened it, held a moment too long.
+                KeyCode::Backspace | KeyCode::Delete => Vec::new(),
+                // Any other key means the user is doing something else, most
+                // likely typing the next task. Close the dialog and let the
+                // key act as it would on the list, so nothing typed is lost
+                // and the Enter that ends the task cannot confirm a delete.
+                _ => {
+                    self.mode = Mode::Normal;
+                    self.handle_normal(key)
+                }
             },
             Mode::ChooseAction { key: target } => match key.code {
                 KeyCode::Enter => {
@@ -1092,6 +1130,9 @@ impl App {
     /// Ctrl+U and Ctrl+W — stay with the text; the rest are actions.
     fn handle_normal(&mut self, key: KeyEvent) -> Vec<Effect> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if !matches!(key.code, KeyCode::Backspace | KeyCode::Delete) {
+            self.erase_run = None;
+        }
 
         // Shift+Tab swaps agnt's prompt for the user's shell and back. The
         // task text stays where it was, so a trip through the shell to find
@@ -1156,13 +1197,27 @@ impl App {
 
             // Editing the prompt. Up and Down belong to the list, so only
             // the horizontal keys move the caret.
-            KeyCode::Backspace if !self.draft.buffer.is_empty() => self.draft.backspace(),
-            KeyCode::Delete if !self.draft.buffer.is_empty() => self.draft.delete(),
+            KeyCode::Backspace | KeyCode::Delete if !self.draft.buffer.is_empty() => {
+                if key.code == KeyCode::Backspace {
+                    self.draft.backspace();
+                } else {
+                    self.draft.delete();
+                }
+                self.erase_run = Some(Instant::now());
+            }
             // With nothing to edit, Delete acts on the selected row. Backspace
             // too: it is the key labelled "delete" on a Mac. Deleting is
-            // permanent, so it only opens a dialog that Enter confirms.
+            // permanent, so it only opens a dialog that Enter confirms, and
+            // not while the key is still held from erasing the prompt.
             KeyCode::Delete | KeyCode::Backspace => {
-                if let Some(v) = self.selected_view() {
+                let now = Instant::now();
+                if self
+                    .erase_run
+                    .is_some_and(|last| now.duration_since(last) < ERASE_SETTLE)
+                {
+                    self.erase_run = Some(now);
+                } else if let Some(v) = self.selected_view() {
+                    self.erase_run = None;
                     self.mode = Mode::DeleteDialog {
                         key: v.key().clone(),
                         live: v.state().is_live(),
@@ -1762,7 +1817,7 @@ mod tests {
         app.ensure_selection();
         let k = SessionKey::new(Provider::Codex, "a");
 
-        // Esc backs out; other keys are ignored.
+        // Esc backs out; more of the opening key keeps the dialog up.
         app.handle_key(code(KeyCode::Delete));
         assert_eq!(
             app.mode,
@@ -1771,7 +1826,7 @@ mod tests {
                 live: false
             }
         );
-        assert!(app.handle_key(key('q')).is_empty());
+        assert!(app.handle_key(code(KeyCode::Delete)).is_empty());
         assert!(matches!(app.mode, Mode::DeleteDialog { .. }));
         assert!(app.handle_key(code(KeyCode::Esc)).is_empty());
         assert_eq!(app.mode, Mode::Normal);
@@ -1809,6 +1864,76 @@ mod tests {
             app.session_cwd(&SessionKey::new(Provider::Claude, "gone")),
             PathBuf::from(".")
         );
+    }
+
+    #[test]
+    fn holding_backspace_past_the_last_character_does_not_open_the_delete_dialog() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session(Provider::Claude, "a", RuntimeState::Idle)]);
+        app.ensure_selection();
+        for c in "fix".chars() {
+            app.handle_key(key(c));
+        }
+        // Key repeat: the text goes, then the key keeps arriving.
+        for _ in 0..10 {
+            app.handle_key(code(KeyCode::Backspace));
+        }
+        assert!(app.draft.buffer.is_empty());
+        assert_eq!(app.mode, Mode::Normal);
+
+        // Once the key has rested, Backspace on the empty prompt asks again.
+        app.erase_run = Instant::now().checked_sub(ERASE_SETTLE);
+        app.handle_key(code(KeyCode::Backspace));
+        assert!(matches!(app.mode, Mode::DeleteDialog { .. }));
+    }
+
+    #[test]
+    fn typing_in_the_delete_dialog_goes_to_the_prompt_and_enter_does_not_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session(Provider::Claude, "a", RuntimeState::Idle)]);
+        app.ensure_selection();
+        app.handle_key(code(KeyCode::Backspace));
+        assert!(matches!(app.mode, Mode::DeleteDialog { .. }));
+
+        for c in "next task".chars() {
+            app.handle_key(key(c));
+        }
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.draft.buffer, "next task");
+        let effects = app.handle_key(code(KeyCode::Enter));
+        assert!(
+            !effects.iter().any(|e| matches!(e, Effect::Delete(_))),
+            "{effects:?}"
+        );
+
+        // A paste closes it too.
+        app.draft.clear();
+        app.handle_key(code(KeyCode::Backspace));
+        assert!(matches!(app.mode, Mode::DeleteDialog { .. }));
+        app.handle_paste("pasted");
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.draft.buffer, "pasted");
+    }
+
+    #[test]
+    fn after_a_delete_the_next_row_is_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(
+            &dir,
+            vec![
+                session(Provider::Claude, "a", RuntimeState::Idle),
+                session(Provider::Claude, "b", RuntimeState::Idle),
+                session(Provider::Claude, "c", RuntimeState::Idle),
+            ],
+        );
+        let order = app.session_keys_in_order();
+        app.selected = Some(order[1].clone());
+        app.apply_deleted(order[1].clone(), Ok(()));
+        assert_eq!(app.selected, Some(order[2].clone()));
+
+        // At the end of the list, the previous row.
+        app.apply_deleted(order[2].clone(), Ok(()));
+        assert_eq!(app.selected, Some(order[0].clone()));
     }
 
     #[test]

@@ -30,7 +30,7 @@ Hiding stores a `hidden_at` marker on the session's metadata. **The marker keeps
 
 # Delete
 
-Delete runs the provider's own CLI after agnt asks for confirmation.[^decisions]
+Delete runs the provider's own CLI after agnt asks for confirmation.[^decisions] In the list, the dialog takes Enter, and any typing closes it (see [Prompt](/ui/prompt.md)). `agnt delete` takes only `y` or `yes`; an empty answer or end of input cancels, and with no terminal on stdin it refuses (exit code 3) unless `--yes` is given.
 
 * [Claude Code](/providers/claude-code.md): `claude stop` if the session is active, then `claude rm`.
 * [Codex](/providers/codex.md): `codex delete`.
