@@ -41,6 +41,66 @@ pub struct GitInfo {
     pub observed_at: DateTime<Utc>,
 }
 
+/// What git says about a live session's directory now: its branch and
+/// uncommitted work. It belongs to the directory, so sessions sharing one
+/// show the same, and it is never stored, since a count from an earlier run
+/// would pass for the tree as it is now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Workspace {
+    /// `None` on a detached HEAD, or when git could not say.
+    pub branch: Option<String>,
+    pub changes: Changes,
+}
+
+/// Uncommitted work in a working tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Changes {
+    /// git failed or timed out: nothing is known, which is not the
+    /// same as a clean tree.
+    Unread,
+    /// Tracked paths that differ from HEAD, with the lines added and removed
+    /// in them (`None` when they could not be counted), and the untracked
+    /// entries `git status` lists beside them. Their lines are not counted:
+    /// git has no diff for them.
+    Counted {
+        files: u32,
+        lines: Option<(u32, u32)>,
+        untracked: u32,
+    },
+}
+
+impl Changes {
+    /// `3 files +120 -8`, `1 file` when only binary content changed, and
+    /// `, 2 untracked` after it for new paths that git does not track yet (a
+    /// new directory is one). Empty for a clean tree, which needs no mention
+    /// on a row. `changes ?` when nothing could be read, and
+    /// `3 files (lines ?)` when the lines could not be counted, so neither
+    /// passes for something it is not.
+    pub fn label(&self) -> String {
+        let Self::Counted {
+            files,
+            lines,
+            untracked,
+        } = *self
+        else {
+            return "changes ?".to_string();
+        };
+        let mut parts = Vec::new();
+        if files > 0 {
+            let noun = if files == 1 { "file" } else { "files" };
+            parts.push(match lines {
+                Some((0, 0)) => format!("{files} {noun}"),
+                Some((added, removed)) => format!("{files} {noun} +{added} -{removed}"),
+                None => format!("{files} {noun} (lines ?)"),
+            });
+        }
+        if untracked > 0 {
+            parts.push(format!("{untracked} untracked"));
+        }
+        parts.join(", ")
+    }
+}
+
 /// Where the execution lives. Separate from the key so a restarted job or a
 /// different server connection does not become a "new" conversation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +179,16 @@ pub struct Session {
 }
 
 impl Session {
+    /// A finished conversation rather than work in progress; see
+    /// `SessionView::is_history`.
+    pub fn is_history(&self) -> bool {
+        match self.runtime.state {
+            RuntimeState::Stopped => true,
+            RuntimeState::Unknown => self.origin == Origin::History,
+            _ => false,
+        }
+    }
+
     pub fn new(key: SessionKey, cwd: impl Into<PathBuf>) -> Self {
         Self {
             key,
@@ -202,6 +272,8 @@ pub enum TitleSource {
 pub struct SessionView {
     pub session: Session,
     pub meta: SessionMeta,
+    /// What git says about the directory now; only live, listed rows have it.
+    pub workspace: Option<Workspace>,
 }
 
 impl SessionView {
@@ -295,11 +367,7 @@ impl SessionView {
     /// a session the provider still lists stays visible even while its state
     /// is unconfirmed.
     pub fn is_history(&self) -> bool {
-        match self.state() {
-            RuntimeState::Stopped => true,
-            RuntimeState::Unknown => self.session.origin == Origin::History,
-            _ => false,
-        }
+        self.session.is_history()
     }
 
     /// Repository this session's directory belongs to.
@@ -307,13 +375,25 @@ impl SessionView {
         repo_and_worktree(&self.session.cwd).0
     }
 
-    /// The branch when git reported one, otherwise the worktree directory,
-    /// which is what actually distinguishes two rows in the same repository.
+    /// The branch the session recorded, else the one git says the directory
+    /// is on now. Without one, the worktree directory, which is what actually
+    /// distinguishes two rows in the same repository.
     pub fn branch_or_worktree(&self) -> Option<String> {
+        let live = || self.workspace.as_ref()?.branch.as_deref();
         self.session
             .branch()
-            .map(str::to_string)
+            .or_else(live)
+            .map(text::sanitize)
             .or_else(|| repo_and_worktree(&self.session.cwd).1)
+    }
+
+    /// Uncommitted work in the session's directory, as a short label; empty
+    /// when the tree is clean or was not read.
+    pub fn changes_label(&self) -> String {
+        self.workspace
+            .as_ref()
+            .map(|w| w.changes.label())
+            .unwrap_or_default()
     }
 
     /// Age of the last activity the provider reported.
@@ -430,6 +510,7 @@ mod tests {
         SessionView {
             session: Session::new(key.clone(), "/tmp/x"),
             meta: SessionMeta::new(key),
+            workspace: None,
         }
     }
 
@@ -566,5 +647,24 @@ mod tests {
         assert_eq!(meta.workflow, WorkflowState::Review);
         let back = serde_json::to_value(&meta).unwrap();
         assert_eq!(back["future_field"]["a"], 1);
+    }
+
+    #[test]
+    fn change_labels_say_files_and_lines_and_nothing_when_clean() {
+        let c = |files, lines, untracked| {
+            Changes::Counted {
+                files,
+                lines,
+                untracked,
+            }
+            .label()
+        };
+        assert_eq!(c(0, Some((0, 0)), 0), "");
+        assert_eq!(c(1, Some((0, 0)), 0), "1 file");
+        assert_eq!(c(3, Some((120, 8)), 0), "3 files +120 -8");
+        assert_eq!(c(2, None, 0), "2 files (lines ?)");
+        assert_eq!(c(0, Some((0, 0)), 2), "2 untracked");
+        assert_eq!(c(3, Some((120, 8)), 1), "3 files +120 -8, 1 untracked");
+        assert_eq!(Changes::Unread.label(), "changes ?");
     }
 }

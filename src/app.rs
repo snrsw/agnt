@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use crate::model::{
-    Origin, Provider, Runtime, RuntimeState, Session, SessionKey, SessionMeta, SessionView, View,
+    Origin, Provider, Runtime, RuntimeState, Session, SessionKey, SessionMeta, SessionView, View, Workspace,
     session::sort_views,
 };
 use crate::providers::{Adapter, AdapterError, AttachPlan, Discovery, StartOutcome, StartRequest};
@@ -25,6 +25,7 @@ use crate::storage::{self, CacheStore, MetadataStore, Paths};
 use crate::terminal::{self, InputGate, TerminalGuard};
 use crate::transcript::Turn;
 use crate::ui;
+use crate::workspace::Workspaces;
 
 /// Results of background work, delivered to the event loop.
 #[derive(Debug)]
@@ -54,6 +55,14 @@ pub enum AppEvent {
     /// The embedded shell wrote to its screen. Carries nothing: the screen
     /// itself lives behind the shell's own lock, and this only says "redraw".
     ShellDrew,
+    /// Git facts for a working directory: `Ok(None)` outside a repository,
+    /// `Err` when git could not say. `took` is how long git needed, which
+    /// paces the next read.
+    WorkspaceRead {
+        cwd: PathBuf,
+        git: Result<Option<Workspace>, AdapterError>,
+        took: std::time::Duration,
+    },
 }
 
 /// How long Backspace or Delete has to rest after erasing prompt text before
@@ -236,6 +245,8 @@ pub enum Effect {
     /// Give the terminal to a command, then refresh. Used when a provider can
     /// only start interactively.
     RunPlan(Box<AttachPlan>),
+    /// Read these directories of live sessions with git.
+    ReadWorkspaces(Vec<PathBuf>),
     Quit,
 }
 
@@ -359,6 +370,11 @@ pub struct App {
     /// repeats must not spill over into deleting the selected session once
     /// the text is gone. See `ERASE_SETTLE`.
     erase_run: Option<Instant>,
+    /// What git says about the directories live sessions run in. It
+    /// describes a directory, not a conversation, so it is kept apart from
+    /// the sessions, joined in when a row is drawn, and never cached: nothing
+    /// shown predates this run.
+    workspaces: Workspaces,
     store: MetadataStore,
     cache: CacheStore,
 }
@@ -415,6 +431,7 @@ impl App {
             list_hits: Default::default(),
             notice: None,
             erase_run: None,
+            workspaces: Workspaces::default(),
             store,
             cache,
         };
@@ -432,17 +449,21 @@ impl App {
 
     /// Every known session joined with its metadata (default when absent).
     pub fn views(&self) -> Vec<SessionView> {
-        self.sessions
-            .values()
-            .map(|s| SessionView {
-                session: s.clone(),
-                meta: self
-                    .metas
-                    .get(&s.key)
-                    .cloned()
-                    .unwrap_or_else(|| SessionMeta::new(s.key.clone())),
-            })
-            .collect()
+        self.sessions.values().map(|s| self.view(s)).collect()
+    }
+
+    /// A session joined with its metadata and, while it is live, listed
+    /// work, what git last said about its directory. A finished conversation
+    /// is not described by whatever its directory holds today.
+    fn view(&self, s: &Session) -> SessionView {
+        SessionView {
+            session: s.clone(),
+            meta: self.meta_for(&s.key),
+            workspace: self
+                .is_live_listed(s)
+                .then(|| self.workspaces.get(&s.cwd).cloned())
+                .flatten(),
+        }
     }
 
     /// Keys known from either the cache or metadata (for ID resolution).
@@ -602,11 +623,7 @@ impl App {
     }
 
     pub fn view_of(&self, key: &SessionKey) -> Option<SessionView> {
-        let session = self.sessions.get(key)?;
-        Some(SessionView {
-            session: session.clone(),
-            meta: self.meta_for(key),
-        })
+        Some(self.view(self.sessions.get(key)?))
     }
 
     /// Keep the selection on the same key when rows change; fall back to the
@@ -786,6 +803,27 @@ impl App {
             }
         }
         self.ensure_selection();
+    }
+
+    // ----- working directories ----------------------------------------
+
+    /// Directories of live, listed sessions to read with git now.
+    pub fn workspaces_due(&mut self, now: std::time::Instant) -> Vec<PathBuf> {
+        let live: Vec<PathBuf> = self.live_dirs().cloned().collect();
+        self.workspaces.due(live, now)
+    }
+
+    fn live_dirs(&self) -> impl Iterator<Item = &PathBuf> {
+        self.sessions
+            .values()
+            .filter(|s| self.is_live_listed(s))
+            .map(|s| &s.cwd)
+    }
+
+    /// Live work on the list, in a directory git can be asked about.
+    fn is_live_listed(&self, s: &Session) -> bool {
+        let hidden = self.metas.get(&s.key).is_some_and(|m| m.is_hidden());
+        !(s.is_history() || hidden) && s.cwd.is_absolute()
     }
 
     /// Claim the refresh slot. Returns false when a refresh is already in
@@ -1318,7 +1356,10 @@ impl App {
                 self.ensure_selection();
             }
             KeyCode::Char('f') if ctrl => self.mode = Mode::Search,
-            KeyCode::Char('r') if ctrl => return vec![Effect::Refresh],
+            KeyCode::Char('r') if ctrl => {
+                self.workspaces.expire();
+                return vec![Effect::Refresh];
+            }
             // One switch for everything folded away: stopped sessions,
             // saved history and hidden rows.
             KeyCode::Char('o') if ctrl => {
@@ -1400,11 +1441,20 @@ impl App {
             }
         );
         let done = matches!(event, AppEvent::RefreshDone);
+        let mut effects = Vec::new();
         self.handle_app_event(event);
         if started || (done && std::mem::take(&mut self.refresh_queued)) {
-            return vec![Effect::Refresh];
+            effects.push(Effect::Refresh);
         }
-        Vec::new()
+        // Each listing also reads the directories of live sessions that are
+        // due, so the count keeps the list's own pace.
+        if done {
+            let due = self.workspaces_due(std::time::Instant::now());
+            if !due.is_empty() {
+                effects.push(Effect::ReadWorkspaces(due));
+            }
+        }
+        effects
     }
 
     pub fn handle_app_event(&mut self, event: AppEvent) {
@@ -1471,6 +1521,7 @@ impl App {
             AppEvent::Deleted { key, result } => self.apply_deleted(key, result),
             // The shell drew; the next frame picks the screen up.
             AppEvent::ShellDrew => {}
+            AppEvent::WorkspaceRead { cwd, git, took } => self.workspaces.apply_read(&cwd, git, took),
         }
     }
 }
@@ -1626,6 +1677,10 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
             polled.push(adapter.clone());
         }
     }
+    // The branch and uncommitted work shown on live rows, read after each
+    // listing. A few directories at a time, so many never crowd the machine.
+    let workspace_gate = Arc::new(tokio::sync::Semaphore::new(4));
+
     let mut effects: Vec<Effect> = Vec::new();
     loop {
         // Both of these are properties of the frame about to be drawn: the
@@ -1688,6 +1743,19 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
             match effect {
                 Effect::Quit => app.should_quit = true,
                 Effect::Refresh => spawn_refresh(&mut app, &adapters, ev_tx.clone()),
+                Effect::ReadWorkspaces(dirs) => {
+                    for cwd in dirs {
+                        let tx = ev_tx.clone();
+                        let gate = workspace_gate.clone();
+                        tokio::spawn(async move {
+                            let _permit = gate.acquire_owned().await;
+                            let started = std::time::Instant::now();
+                            let git = crate::git::observe(&cwd).await;
+                            let took = started.elapsed();
+                            let _ = tx.send(AppEvent::WorkspaceRead { cwd, git, took }).await;
+                        });
+                    }
+                }
                 // The effect decides between attach and resume. Re-deriving it
                 // here from the row's state would ignore what the user picked
                 // in the ChooseAction dialog.
@@ -1722,6 +1790,9 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
                                 )),
                                 Err(e) => Mode::Message(format!("could not run it: {e}")),
                             };
+                            // The session may have changed or committed
+                            // files meanwhile: read them all again.
+                            app.workspaces.expire();
                             spawn_refresh(&mut app, &adapters, ev_tx.clone());
                         }
                         Err(e) => app.mode = Mode::Message(e.to_string()),
@@ -1741,6 +1812,7 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
                         Ok(s) => Mode::Message(format!("{} exited with {s}.", plan.program.display())),
                         Err(e) => Mode::Message(format!("could not run it: {e}")),
                     };
+                    app.workspaces.expire();
                     spawn_refresh(&mut app, &adapters, ev_tx.clone());
                 }
                 Effect::StartShell => start_shell(&mut app, &mut guard, &ev_tx)?,
@@ -3224,7 +3296,7 @@ mod tests {
         assert_eq!(app.sessions[&key].runtime.state, RuntimeState::Starting);
         assert!(matches!(
             app.absorb(AppEvent::RefreshDone).as_slice(),
-            [Effect::Refresh]
+            [Effect::Refresh, Effect::ReadWorkspaces(_)]
         ));
         // A refresh asked for after the start is evidence: a complete listing
         // without the row means it is gone.
@@ -3244,5 +3316,82 @@ mod tests {
         assert!(app.handle_key(code(KeyCode::Esc)).is_empty());
         assert!(app.draft.buffer.is_empty());
         assert_eq!(app.mode, Mode::Normal);
+    }
+
+    // ----- working directories ----------------------------------------
+
+    const FAST: std::time::Duration = std::time::Duration::from_millis(20);
+
+    fn workspace(branch: &str) -> Workspace {
+        Workspace {
+            branch: Some(branch.into()),
+            changes: crate::model::Changes::Counted {
+                files: 2,
+                lines: Some((10, 3)),
+                untracked: 0,
+            },
+        }
+    }
+
+    fn live_and_stopped(dir: &tempfile::TempDir, tree: &Path) -> App {
+        let mut app = app_with(dir, vec![]);
+        let cwd = tree.to_str().unwrap();
+        app.apply_discovery(
+            Provider::Claude,
+            Ok(discovery(
+                vec![
+                    at(cwd, "a", RuntimeState::Running),
+                    at(cwd, "b", RuntimeState::WaitingInput),
+                    at(cwd, "c", RuntimeState::Stopped),
+                ],
+                true,
+            )),
+        );
+        app
+    }
+
+    /// The directories each listing asks to read.
+    fn reads(effects: &[Effect]) -> Vec<PathBuf> {
+        effects
+            .iter()
+            .flat_map(|e| match e {
+                Effect::ReadWorkspaces(dirs) => dirs.clone(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_listing_reads_live_directories_once_until_the_read_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = live_and_stopped(&dir, Path::new("/srv/proj"));
+        let mut other = at("/srv/old", "d", RuntimeState::Stopped);
+        other.origin = Origin::History;
+        app.sessions.insert(other.key.clone(), other);
+        let cwd = PathBuf::from("/srv/proj");
+        // History is never read, and a read under way is not doubled.
+        assert_eq!(reads(&app.absorb(AppEvent::RefreshDone)), vec![cwd.clone()]);
+        assert!(reads(&app.absorb(AppEvent::RefreshDone)).is_empty());
+        app.workspaces.apply_read(&cwd, Ok(Some(workspace("feat"))), FAST);
+        // Read just now: not again until its wait is over, or after Ctrl+R.
+        assert!(reads(&app.absorb(AppEvent::RefreshDone)).is_empty());
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert_eq!(reads(&app.absorb(AppEvent::RefreshDone)), vec![cwd]);
+    }
+
+    #[test]
+    fn live_rows_show_their_directory_and_finished_ones_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = PathBuf::from("/srv/proj");
+        let mut app = live_and_stopped(&dir, &cwd);
+        app.workspaces_due(std::time::Instant::now());
+        app.workspaces.apply_read(&cwd, Ok(Some(workspace("feat"))), FAST);
+        for id in ["a", "b"] {
+            let v = app.view_of(&SessionKey::new(Provider::Claude, id)).unwrap();
+            assert_eq!(v.changes_label(), "2 files +10 -3");
+            assert_eq!(v.branch_or_worktree().as_deref(), Some("feat"));
+        }
+        let stopped = app.view_of(&SessionKey::new(Provider::Claude, "c")).unwrap();
+        assert_eq!(stopped.changes_label(), "");
     }
 }

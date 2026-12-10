@@ -11,6 +11,7 @@
 //! - `transcript`: conversation turns read from the tools' own files
 //! - `storage`: metadata, cache, locking, schema
 //! - `git` / `github`: cwd git info and link enrichment
+//! - `workspace`: what git last said about live directories
 
 pub mod app;
 pub mod cli;
@@ -23,3 +24,4 @@ pub mod storage;
 pub mod terminal;
 pub mod transcript;
 pub mod ui;
+pub mod workspace;

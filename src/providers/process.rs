@@ -13,8 +13,19 @@ pub const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Locate an executable on `PATH` without invoking a shell.
 pub fn find_in_path(name: &str) -> Option<PathBuf> {
+    find_where(name, |_| true)
+}
+
+/// `find_in_path` over absolute entries only, for a program run in another
+/// directory, where a relative entry would be looked up.
+pub fn find_in_absolute_path(name: &str) -> Option<PathBuf> {
+    find_where(name, Path::is_absolute)
+}
+
+fn find_where(name: &str, keep: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
+        .filter(|dir| keep(dir))
         .map(|dir| dir.join(name))
         .find(|candidate| is_executable(candidate))
 }
@@ -40,6 +51,54 @@ pub async fn run(
     cwd: Option<&Path>,
     timeout: Duration,
 ) -> Result<Output, AdapterError> {
+    run_with(program, args, cwd, timeout, |_| {}).await
+}
+
+/// `run` for the git reads agnt makes on its own in session directories.
+/// The child's `PATH` keeps only absolute entries, so nothing the directory
+/// holds is run by name. Variables in agnt's own environment that point git
+/// at another repository, index, or object store are dropped, so the read is
+/// of the directory itself. Messages are in English, so a caller can tell
+/// one failure from another.
+pub async fn run_read_only(
+    program: &Path,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout: Duration,
+) -> Result<Output, AdapterError> {
+    run_with(program, args, cwd, timeout, |cmd| {
+        if let Some(path) = std::env::var_os("PATH") {
+            let absolute = std::env::split_paths(&path).filter(|d| d.is_absolute());
+            if let Ok(joined) = std::env::join_paths(absolute) {
+                cmd.env("PATH", joined);
+            }
+        }
+        cmd.env("LC_ALL", "C");
+        // A partial clone fetches objects it lacks unless told not to, and a
+        // user's `protocol.<name>.allow` can outrank `protocol.allow=never`.
+        cmd.env("GIT_NO_LAZY_FETCH", "1");
+        for var in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_NAMESPACE",
+        ] {
+            cmd.env_remove(var);
+        }
+    })
+    .await
+}
+
+async fn run_with(
+    program: &Path,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    configure: impl FnOnce(&mut Command),
+) -> Result<Output, AdapterError> {
     let command_label = format!(
         "{} {}",
         program.file_name().unwrap_or_default().to_string_lossy(),
@@ -55,6 +114,7 @@ pub async fn run(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
+    configure(&mut cmd);
 
     let output = match tokio::time::timeout(timeout, cmd.output()).await {
         Ok(result) => result?,
