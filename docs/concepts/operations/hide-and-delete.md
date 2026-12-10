@@ -5,6 +5,9 @@ description: Hiding removes a row from agnt's list only; deleting removes the se
 tags: [operations, data]
 generated: { by: claude-opus-5-5, at: 2026-10-18T00:00:00Z }
 sources:
+  - id: cli-rs
+    resource: https://github.com/snrsw/agnt/blob/main/src/cli.rs
+    title: src/cli.rs
   - id: decisions
     resource: https://github.com/snrsw/agnt/blob/main/decisions.md
     title: "DR: Deleting a session from agnt"
@@ -30,7 +33,7 @@ Hiding stores a `hidden_at` marker on the session's metadata. **The marker keeps
 
 # Delete
 
-Delete runs the provider's own CLI after agnt asks for confirmation.[^decisions] In the list, the dialog takes Enter, and any typing closes it (see [Prompt](/ui/prompt.md)). `agnt delete` takes only `y` or `yes`; an empty answer or end of input cancels, and with no terminal on stdin it refuses (exit code 3) unless `--yes` is given.
+Delete runs the provider's own CLI after agnt asks for confirmation.[^decisions] In the list, the dialog takes Enter, and any typing closes it (see [Prompt](/ui/prompt.md)). `agnt delete` takes only `y` or `yes`; an empty answer or end of input cancels, and with no terminal on stdin it refuses (exit code 3) unless `--yes` is given.[^cli-rs]
 
 * [Claude Code](/providers/claude-code.md): `claude stop` if the session is active, then `claude rm`.
 * [Codex](/providers/codex.md): `codex delete`.
@@ -43,3 +46,4 @@ The provider owns the conversation data and its safety checks. Deleting files di
 
 [^decisions]: "DR: Deleting a session from agnt"
 [^adr-0001]: ADR-0001, D6
+[^cli-rs]: src/cli.rs

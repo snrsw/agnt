@@ -1045,11 +1045,16 @@ impl App {
             // Every dialog confirms with Enter and backs out with Esc. A second
             // choice, where there is one, is its first letter.
             Mode::DeleteDialog { key: target, .. } => match key.code {
-                // Only a plain Enter: Shift+Enter and the other newline
-                // chords are typing and fall through to the prompt.
+                // Only a plain Enter confirms. Shift+Enter and Alt+Enter
+                // break a line, so they are typing and fall through to the
+                // prompt below; any other chord on Enter just backs out.
                 KeyCode::Enter if key.modifiers.is_empty() => {
                     self.mode = Mode::Normal;
                     vec![Effect::Delete(target)]
+                }
+                KeyCode::Enter if !key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
+                    self.mode = Mode::Normal;
+                    Vec::new()
                 }
                 KeyCode::Esc => {
                     self.mode = Mode::Normal;
@@ -1211,6 +1216,9 @@ impl App {
             // too: it is the key labelled "delete" on a Mac. Deleting is
             // permanent, so it only opens a dialog that Enter confirms, and
             // not while the key is still held from erasing the prompt.
+            // The window outlasts the default repeat delay on common systems,
+            // not the longest one a user can configure (about 1.8 s on macOS).
+            // Typing closing the dialog is the second guard for that case.
             KeyCode::Delete | KeyCode::Backspace => {
                 let now = Instant::now();
                 if self
@@ -1918,6 +1926,14 @@ mod tests {
         assert!(effects.is_empty(), "{effects:?}");
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(app.draft.buffer, "\n");
+
+        // Ctrl+Enter neither deletes nor attaches: it only backs out.
+        app.draft.clear();
+        app.erase_run = None;
+        app.handle_key(code(KeyCode::Backspace));
+        let effects = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(app.mode, Mode::Normal);
 
         // A paste closes it too.
         app.draft.clear();

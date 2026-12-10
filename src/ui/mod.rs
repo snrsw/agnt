@@ -1079,8 +1079,10 @@ fn draw_dialog(frame: &mut Frame, area: Rect, app: &App) {
         ));
     let lines: Vec<Line> = body.into_iter().map(Line::from).collect();
     let paragraph = Paragraph::new(lines).block(block).wrap(Wrap { trim: false });
-    let height = u16::try_from(paragraph.line_count(width)).unwrap_or(u16::MAX);
-    let rect = centered(area, 80, height.clamp(3, area.height));
+    // `line_count` adds the borders' rows but wraps at the width it is
+    // given, so it gets the width inside the side borders.
+    let height = u16::try_from(paragraph.line_count(width.saturating_sub(2))).unwrap_or(u16::MAX);
+    let rect = centered(area, 80, height.max(3).min(area.height));
     frame.render_widget(Clear, rect);
     frame.render_widget(paragraph, rect);
 }
@@ -1144,8 +1146,17 @@ mod tests {
         let screen = render(&app, 80, 24);
         assert!(screen.contains("refactor the session loader"), "{screen}");
         assert!(screen.contains("Claude"), "{screen}");
-        assert!(screen.contains("Enter: delete"), "{screen}");
-        assert!(screen.contains("to the prompt)"), "{screen}");
+        assert!(screen.contains("Enter: delete   Esc: back"), "{screen}");
+        // However the lines wrap, the last one, naming the keys, is drawn to
+        // its last word.
+        for width in 20..=200 {
+            let screen = render(&app, width, 40);
+            assert!(screen.contains("prompt)"), "{width} columns:\n{screen}");
+        }
+        // A terminal too short for the dialog cuts it instead of panicking.
+        for height in 1..=3 {
+            render(&app, 40, height);
+        }
     }
 
     /// A shell that has not drawn anything yet says so. Starting one costs
