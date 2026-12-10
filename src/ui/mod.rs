@@ -996,6 +996,7 @@ fn centered(area: Rect, width_pct: u16, height: u16) -> Rect {
 }
 
 fn draw_dialog(frame: &mut Frame, area: Rect, app: &App) {
+    let width = centered(area, 80, area.height).width;
     let (title, body): (&str, Vec<String>) = match &app.mode {
         // The list, the search line and the prompt are drawn inline.
         Mode::Normal | Mode::Search => return,
@@ -1028,14 +1029,28 @@ fn draw_dialog(frame: &mut Frame, area: Rect, app: &App) {
             ],
         ),
         Mode::DeleteDialog { key, live } => {
-            let mut lines = vec![
-                format!("target: {}", key.qualified()),
+            // Name the session the way the list does, so the user can tell
+            // which one is about to go; the key alone is an opaque ID.
+            let mut lines = match app.view_of(key) {
+                // One line, so a long title cannot push the keys off.
+                Some(v) => vec![
+                    text::truncate_to_width(&v.title().0, usize::from(width.saturating_sub(2))),
+                    format!(
+                        "{} · {} · {}",
+                        key.provider.label(),
+                        v.state_label(),
+                        v.repo()
+                    ),
+                ],
+                None => vec![format!("target: {}", key.qualified())],
+            };
+            lines.push(
                 "Permanently deletes the session through the tool's own CLI. This cannot be undone.".into(),
-            ];
+            );
             if *live {
                 lines.push("It is running: it is stopped first, then deleted.".into());
             }
-            lines.push("Enter: delete   Esc: back".into());
+            lines.push("Enter: delete   Esc: back   (typing goes back to the prompt)".into());
             ("Delete", lines)
         }
         Mode::ChooseAction { key } => (
@@ -1053,9 +1068,8 @@ fn draw_dialog(frame: &mut Frame, area: Rect, app: &App) {
         Mode::Message(msg) => ("Message", vec![msg.clone(), "Press any key to close".into()]),
     };
 
-    let height = (body.len() as u16) + 2;
-    let rect = centered(area, 80, height.max(3));
-    frame.render_widget(Clear, rect);
+    // Long lines wrap, so the height is counted after wrapping; counting
+    // logical lines cut the last one, which is the one naming the keys.
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(theme::accent())
@@ -1064,10 +1078,13 @@ fn draw_dialog(frame: &mut Frame, area: Rect, app: &App) {
             theme::accent().add_modifier(Modifier::BOLD),
         ));
     let lines: Vec<Line> = body.into_iter().map(Line::from).collect();
-    frame.render_widget(
-        Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
-        rect,
-    );
+    let paragraph = Paragraph::new(lines).block(block).wrap(Wrap { trim: false });
+    // `line_count` adds the borders' rows but wraps at the width it is
+    // given, so it gets the width inside the side borders.
+    let height = u16::try_from(paragraph.line_count(width.saturating_sub(2))).unwrap_or(u16::MAX);
+    let rect = centered(area, 80, height.max(3).min(area.height));
+    frame.render_widget(Clear, rect);
+    frame.render_widget(paragraph, rect);
 }
 
 #[cfg(test)]
@@ -1115,6 +1132,31 @@ mod tests {
             .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn the_delete_dialog_names_the_session_and_keeps_its_keys_on_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = "refactor the session loader so that ".repeat(5);
+        let mut app = app_with(&dir, vec![session("a", &long, RuntimeState::Idle)]);
+        app.mode = crate::app::Mode::DeleteDialog {
+            key: SessionKey::new(Provider::Claude, "a"),
+            live: false,
+        };
+        let screen = render(&app, 80, 24);
+        assert!(screen.contains("refactor the session loader"), "{screen}");
+        assert!(screen.contains("Claude"), "{screen}");
+        assert!(screen.contains("Enter: delete   Esc: back"), "{screen}");
+        // However the lines wrap, the last one, naming the keys, is drawn to
+        // its last word.
+        for width in 20..=200 {
+            let screen = render(&app, width, 40);
+            assert!(screen.contains("prompt)"), "{width} columns:\n{screen}");
+        }
+        // A terminal too short for the dialog cuts it instead of panicking.
+        for height in 1..=3 {
+            render(&app, 40, height);
+        }
     }
 
     /// A shell that has not drawn anything yet says so. Starting one costs
