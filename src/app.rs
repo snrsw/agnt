@@ -314,7 +314,7 @@ pub struct App {
     /// The refresh in flight was started by the timer, not by the user or
     /// by something agnt did. It is not announced in the header, which would
     /// otherwise blink every few seconds, and does not rewrite the cache.
-    pub refresh_quiet: bool,
+    refresh_quiet: bool,
     /// When the last refresh finished, for spacing the timer's refreshes.
     last_refresh_done: Option<Instant>,
     pub cache_saved_at: Option<DateTime<Utc>>,
@@ -327,6 +327,10 @@ pub struct App {
     /// The session whose turns were last asked for, so each selection reads
     /// its transcript once.
     conversation_asked: Option<SessionKey>,
+    /// The selected session's state when its conversation was last asked
+    /// for. A refresh that changes it reads the conversation again, so the
+    /// turn a session wrote as it finished is not missed.
+    conversation_state: Option<RuntimeState>,
     /// The new-session prompt, always live. Typing goes here in task mode.
     pub draft: NewSession,
     /// Whether the text area is taking a task or a `cd`.
@@ -394,6 +398,7 @@ impl App {
             preview_requested: BTreeSet::new(),
             conversations: BTreeMap::new(),
             conversation_asked: None,
+            conversation_state: None,
             draft: NewSession::new(Provider::Claude),
             input_mode: InputMode::default(),
             shell_cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
@@ -786,6 +791,23 @@ impl App {
         true
     }
 
+    /// Claim the refresh slot for the timer. Unlike [`Self::begin_refresh`],
+    /// nothing is queued when a refresh is in flight: that one will do.
+    pub fn begin_quiet_refresh(&mut self) -> bool {
+        if self.refreshing {
+            return false;
+        }
+        self.begin_refresh();
+        self.refresh_quiet = true;
+        true
+    }
+
+    /// Whether a refresh the user or an operation asked for is running. The
+    /// timer's refreshes are not announced.
+    pub fn refresh_announced(&self) -> bool {
+        self.refreshing && !self.refresh_quiet
+    }
+
     /// When the timer should refresh next, or `None` while a refresh is in
     /// flight. Often while a session is working or waiting, since that is
     /// when one can start waiting on the user; rarely otherwise (an idle
@@ -795,7 +817,17 @@ impl App {
         if self.refreshing {
             return None;
         }
-        let interval = if self.sessions.values().any(|s| s.runtime.state.is_active()) {
+        // A failed listing marks rows unconfirmed; one that was working or
+        // waiting still counts, so one failed poll does not slow the timer.
+        let active = self.views().iter().any(|v| {
+            let rt = &v.session.runtime;
+            let state = match rt.state {
+                RuntimeState::Unknown => rt.last_known_state.unwrap_or(RuntimeState::Unknown),
+                state => state,
+            };
+            state.is_active() && !v.is_hidden()
+        });
+        let interval = if active {
             AUTO_REFRESH_ACTIVE
         } else {
             AUTO_REFRESH_QUIET
@@ -933,6 +965,7 @@ impl App {
             return None;
         }
         self.conversation_asked = Some(key.clone());
+        self.conversation_state = self.sessions.get(&key).map(|s| s.runtime.state);
         Some(key)
     }
 
@@ -1372,8 +1405,13 @@ impl App {
                 self.last_refresh_done = Some(Instant::now());
                 // A working or waiting session may still be writing its
                 // conversation: read the selected one again so the pane
-                // follows it. An idle one has finished, so its file is left.
-                if self.selected_view().is_some_and(|v| v.state().is_active()) {
+                // follows it. One that just finished wrote its last turn, so
+                // a change of state reads it once more; after that an idle
+                // session's file is left alone.
+                if self
+                    .selected_view()
+                    .is_some_and(|v| v.state().is_active() || Some(v.state()) != self.conversation_state)
+                {
                     self.conversation_asked = None;
                 }
             }
@@ -1461,9 +1499,12 @@ fn spawn_adapter_call<Fut>(
 /// runtime state, so a refresh does not also call `observe`: for Claude that
 /// ran `claude agents --json` twice more, for the same answer.
 fn spawn_refresh(app: &mut App, adapters: &[Arc<dyn Adapter>], tx: mpsc::Sender<AppEvent>) {
-    if !app.begin_refresh() {
-        return;
+    if app.begin_refresh() {
+        spawn_discovery(adapters, tx);
     }
+}
+
+fn spawn_discovery(adapters: &[Arc<dyn Adapter>], tx: mpsc::Sender<AppEvent>) {
     let adapters: Vec<Arc<dyn Adapter>> = adapters.to_vec();
     tokio::spawn(async move {
         let mut set = JoinSet::new();
@@ -1483,11 +1524,9 @@ fn spawn_refresh(app: &mut App, adapters: &[Arc<dyn Adapter>], tx: mpsc::Sender<
 /// The timer's refresh: only the providers that can see a session's state
 /// change, and without announcing itself.
 fn spawn_auto_refresh(app: &mut App, adapters: &[Arc<dyn Adapter>], tx: mpsc::Sender<AppEvent>) {
-    if adapters.is_empty() || app.refreshing {
-        return;
+    if !adapters.is_empty() && app.begin_quiet_refresh() {
+        spawn_discovery(adapters, tx);
     }
-    spawn_refresh(app, adapters, tx);
-    app.refresh_quiet = true;
 }
 
 /// Start the embedded shell, sized to the text area it will be drawn in.
@@ -2895,6 +2934,15 @@ mod tests {
         list(&mut app, RuntimeState::WaitingInput);
         assert_eq!(app.next_auto_refresh(), Some(now + AUTO_REFRESH_ACTIVE));
 
+        // One failed poll leaves the rows unconfirmed, not the timer slower.
+        app.apply_discovery(
+            Provider::Claude,
+            Err(AdapterError::CliMissing {
+                binary: "claude".into(),
+            }),
+        );
+        assert_eq!(app.next_auto_refresh(), Some(now + AUTO_REFRESH_ACTIVE));
+
         // Idle has finished its turn and does not change by itself.
         list(&mut app, RuntimeState::Idle);
         assert_eq!(app.next_auto_refresh(), Some(now + AUTO_REFRESH_QUIET));
@@ -2924,8 +2972,7 @@ mod tests {
             )),
         };
 
-        assert!(app.begin_refresh());
-        app.refresh_quiet = true;
+        assert!(app.begin_quiet_refresh());
         app.absorb(found());
         assert_eq!(cached(), 0, "the timer's refresh does not write");
         app.absorb(AppEvent::RefreshDone);
@@ -3017,10 +3064,12 @@ mod tests {
     fn a_refresh_asked_for_during_a_quiet_one_is_announced() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = app_with(&dir, vec![]);
-        assert!(app.begin_refresh());
-        app.refresh_quiet = true;
+        assert!(app.begin_quiet_refresh());
+        assert!(!app.refresh_announced());
+        assert!(!app.begin_quiet_refresh(), "the timer does not queue");
+        assert!(!app.refresh_queued);
         assert!(!app.begin_refresh());
-        assert!(!app.refresh_quiet);
+        assert!(app.refresh_announced(), "someone is waiting on the queued one");
         app.absorb(AppEvent::RefreshDone);
         assert!(!app.refresh_quiet);
         assert!(app.last_refresh_done.is_some());
@@ -3044,7 +3093,7 @@ mod tests {
         app.absorb(AppEvent::RefreshDone);
         assert!(app.take_conversation_request().is_some());
 
-        // An idle session has finished writing.
+        // Finishing wrote the last turn: read once more, then leave it.
         app.apply_discovery(
             Provider::Claude,
             Ok(discovery(
@@ -3053,7 +3102,15 @@ mod tests {
             )),
         );
         app.absorb(AppEvent::RefreshDone);
-        assert!(app.take_conversation_request().is_none());
+        assert!(
+            app.take_conversation_request().is_some(),
+            "the turn written on finishing"
+        );
+        app.absorb(AppEvent::RefreshDone);
+        assert!(
+            app.take_conversation_request().is_none(),
+            "idle does not change by itself"
+        );
 
         app.apply_discovery(
             Provider::Claude,
@@ -3063,6 +3120,11 @@ mod tests {
             )),
         );
         app.show_history = true;
+        app.absorb(AppEvent::RefreshDone);
+        assert!(
+            app.take_conversation_request().is_some(),
+            "stopping is a change too"
+        );
         app.absorb(AppEvent::RefreshDone);
         assert!(app.take_conversation_request().is_none());
     }

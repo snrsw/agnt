@@ -24,7 +24,7 @@ sources:
 
 Beside the list, the pane shows the last 40 user and assistant turns of the selected [session](/model/session.md). It is read-only; to reply, [attach or resume](/operations/attach-and-resume.md).
 
-The turns are read when the session is selected. While the selected session is working or waiting on you, they are read again after each refresh of the list, so the pane follows a running conversation. A re-read that fails keeps the turns already shown.[^app-rs]
+The turns are read when the session is selected. While the selected session is working or waiting on you, they are read again after each refresh of the list, so the pane follows a running conversation. A refresh that changes its state reads them once more, so the turn it wrote as it finished is shown. A re-read that fails keeps the turns already shown.[^app-rs]
 
 # How a turn is drawn
 
