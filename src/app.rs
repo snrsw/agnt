@@ -331,6 +331,12 @@ pub struct App {
     /// for. A refresh that changes it reads the conversation again, so the
     /// turn a session wrote as it finished is not missed.
     conversation_state: Option<RuntimeState>,
+    /// The session whose conversation is being read. Another read of it
+    /// waits for this one, so replies cannot land out of order.
+    conversation_reading: Option<SessionKey>,
+    /// Sessions deleted while a refresh was in flight. Its listing may have
+    /// been taken before the delete, so it must not bring them back.
+    deleted_during_refresh: BTreeSet<SessionKey>,
     /// The new-session prompt, always live. Typing goes here in task mode.
     pub draft: NewSession,
     /// Whether the text area is taking a task or a `cd`.
@@ -399,6 +405,8 @@ impl App {
             conversations: BTreeMap::new(),
             conversation_asked: None,
             conversation_state: None,
+            conversation_reading: None,
+            deleted_during_refresh: BTreeSet::new(),
             draft: NewSession::new(Provider::Claude),
             input_mode: InputMode::default(),
             shell_cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
@@ -665,6 +673,9 @@ impl App {
                             .cloned()
                     });
                 }
+                if self.refreshing {
+                    self.deleted_during_refresh.insert(key.clone());
+                }
                 self.sessions.remove(&key);
                 self.metas.remove(&key);
                 let forgot = match &self.metadata_error {
@@ -689,7 +700,9 @@ impl App {
             Ok(d) => {
                 let found: BTreeSet<SessionKey> = d.sessions.iter().map(|s| s.key.clone()).collect();
                 for s in d.sessions {
-                    self.sessions.insert(s.key.clone(), s);
+                    if !self.deleted_during_refresh.contains(&s.key) {
+                        self.sessions.insert(s.key.clone(), s);
+                    }
                 }
                 let missing: Vec<SessionKey> = self
                     .sessions
@@ -817,15 +830,20 @@ impl App {
         if self.refreshing {
             return None;
         }
-        // A failed listing marks rows unconfirmed; one that was working or
-        // waiting still counts, so one failed poll does not slow the timer.
-        let active = self.views().iter().any(|v| {
-            let rt = &v.session.runtime;
+        // A failed listing marks rows unconfirmed. One that was working or
+        // waiting until recently still counts, so a failed poll does not
+        // slow the timer; a listing that keeps failing does, once the last
+        // confirmation is older than UNCONFIRMED_STILL_ACTIVE.
+        let recent = Utc::now() - UNCONFIRMED_STILL_ACTIVE;
+        let active = self.sessions.values().any(|s| {
+            let rt = &s.runtime;
             let state = match rt.state {
-                RuntimeState::Unknown => rt.last_known_state.unwrap_or(RuntimeState::Unknown),
+                RuntimeState::Unknown if rt.observed_at.is_some_and(|at| at > recent) => {
+                    rt.last_known_state.unwrap_or(RuntimeState::Unknown)
+                }
                 state => state,
             };
-            state.is_active() && !v.is_hidden()
+            state.is_active() && !self.metas.get(&s.key).is_some_and(|m| m.is_hidden())
         });
         let interval = if active {
             AUTO_REFRESH_ACTIVE
@@ -961,9 +979,11 @@ impl App {
     /// The selected session's key, once each time the selection changes to it.
     pub fn take_conversation_request(&mut self) -> Option<SessionKey> {
         let key = self.selected.clone()?;
-        if self.conversation_asked.as_ref() == Some(&key) {
+        if self.conversation_asked.as_ref() == Some(&key) || self.conversation_reading.as_ref() == Some(&key)
+        {
             return None;
         }
+        self.conversation_reading = Some(key.clone());
         self.conversation_asked = Some(key.clone());
         self.conversation_state = self.sessions.get(&key).map(|s| s.runtime.state);
         Some(key)
@@ -1399,19 +1419,23 @@ impl App {
                 }
             }
             AppEvent::RefreshDone => {
+                let announced = !self.refresh_quiet;
+                self.deleted_during_refresh.clear();
                 self.refreshing = false;
                 self.refresh_quiet = false;
                 self.refresh_started_at = None;
                 self.last_refresh_done = Some(Instant::now());
-                // A working or waiting session may still be writing its
-                // conversation: read the selected one again so the pane
-                // follows it. One that just finished wrote its last turn, so
-                // a change of state reads it once more; after that an idle
-                // session's file is left alone.
-                if self
-                    .selected_view()
-                    .is_some_and(|v| v.state().is_active() || Some(v.state()) != self.conversation_state)
-                {
+                // Read the selected conversation again when it may have
+                // grown: the session is working, its state changed since the
+                // last read (the turn written on finishing or on starting to
+                // wait), or the user or an operation asked for this refresh,
+                // as on return from an attached CLI. A timer refresh leaves a
+                // waiting or idle session's file alone.
+                if self.selected_view().is_some_and(|v| {
+                    announced
+                        || matches!(v.state(), RuntimeState::Starting | RuntimeState::Running)
+                        || Some(v.state()) != self.conversation_state
+                }) {
                     self.conversation_asked = None;
                 }
             }
@@ -1424,16 +1448,21 @@ impl App {
                     s.preview = Some(text);
                 }
             }
-            AppEvent::Conversed { key, result } => match result {
-                Ok(turns) => {
-                    self.conversations.insert(key, turns);
+            AppEvent::Conversed { key, result } => {
+                if self.conversation_reading.as_ref() == Some(&key) {
+                    self.conversation_reading = None;
                 }
-                // A failed read leaves the panel empty, as for a missing file,
-                // but a failed re-read keeps the turns already shown.
-                Err(_) => {
-                    self.conversations.entry(key).or_default();
+                match result {
+                    Ok(turns) => {
+                        self.conversations.insert(key, turns);
+                    }
+                    // A failed read leaves the panel empty, as for a missing file,
+                    // but a failed re-read keeps the turns already shown.
+                    Err(_) => {
+                        self.conversations.entry(key).or_default();
+                    }
                 }
-            },
+            }
             AppEvent::Started {
                 provider,
                 cwd,
@@ -1556,6 +1585,9 @@ fn start_shell(
 /// elsewhere.
 const AUTO_REFRESH_ACTIVE: Duration = Duration::from_secs(5);
 const AUTO_REFRESH_QUIET: Duration = Duration::from_secs(30);
+/// How long a row a failed listing left unconfirmed keeps the timer at the
+/// active interval.
+const UNCONFIRMED_STILL_ACTIVE: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
 
 /// How often the list asks again while a session it started is unconfirmed.
 const STARTING_POLL: std::time::Duration = std::time::Duration::from_secs(2);
@@ -3078,55 +3110,83 @@ mod tests {
     /// The conversation pane follows a live session: each refresh reads the
     /// selected one again. A stopped one is read once.
     #[test]
-    fn each_refresh_rereads_the_conversation_of_an_active_selection() {
+    fn refreshes_reread_the_conversation_when_it_may_have_grown() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = app_with(&dir, vec![]);
-        app.apply_discovery(
-            Provider::Claude,
-            Ok(discovery(
-                vec![session(Provider::Claude, "a", RuntimeState::Running)],
-                true,
-            )),
-        );
-        assert!(app.take_conversation_request().is_some());
-        assert!(app.take_conversation_request().is_none());
-        app.absorb(AppEvent::RefreshDone);
-        assert!(app.take_conversation_request().is_some());
+        let key = SessionKey::new(Provider::Claude, "a");
+        let list = |app: &mut App, state| {
+            app.apply_discovery(
+                Provider::Claude,
+                Ok(discovery(vec![session(Provider::Claude, "a", state)], true)),
+            )
+        };
+        // Answer the read in flight, as the event loop would.
+        let read = |app: &mut App| {
+            let asked = app.take_conversation_request();
+            if let Some(k) = &asked {
+                app.absorb(AppEvent::Conversed {
+                    key: k.clone(),
+                    result: Ok(vec![]),
+                });
+            }
+            asked.is_some()
+        };
+        let timer = |app: &mut App, state| {
+            assert!(app.begin_quiet_refresh());
+            list(app, state);
+            app.absorb(AppEvent::RefreshDone);
+        };
 
-        // Finishing wrote the last turn: read once more, then leave it.
-        app.apply_discovery(
-            Provider::Claude,
-            Ok(discovery(
-                vec![session(Provider::Claude, "a", RuntimeState::Idle)],
-                true,
-            )),
-        );
-        app.absorb(AppEvent::RefreshDone);
-        assert!(
-            app.take_conversation_request().is_some(),
-            "the turn written on finishing"
-        );
-        app.absorb(AppEvent::RefreshDone);
+        list(&mut app, RuntimeState::Running);
+        assert_eq!(app.take_conversation_request(), Some(key.clone()));
+        timer(&mut app, RuntimeState::Running);
         assert!(
             app.take_conversation_request().is_none(),
-            "idle does not change by itself"
+            "one read of a key at a time"
         );
+        app.absorb(AppEvent::Conversed {
+            key: key.clone(),
+            result: Ok(vec![]),
+        });
+        assert!(read(&mut app), "the refresh's read goes once the first lands");
 
-        app.apply_discovery(
-            Provider::Claude,
-            Ok(discovery(
-                vec![session(Provider::Claude, "a", RuntimeState::Stopped)],
-                true,
-            )),
-        );
-        app.show_history = true;
+        timer(&mut app, RuntimeState::Running);
+        assert!(read(&mut app), "a working session is still writing");
+
+        timer(&mut app, RuntimeState::WaitingInput);
+        assert!(read(&mut app), "the turn written on starting to wait");
+        timer(&mut app, RuntimeState::WaitingInput);
+        assert!(!read(&mut app), "waiting does not write");
+
+        timer(&mut app, RuntimeState::Idle);
+        assert!(read(&mut app), "the turn written on finishing");
+        timer(&mut app, RuntimeState::Idle);
+        assert!(!read(&mut app), "idle does not change by itself");
+
+        // Ctrl+R, or the return from an attached CLI, always reads it.
+        assert!(app.begin_refresh());
+        list(&mut app, RuntimeState::Idle);
         app.absorb(AppEvent::RefreshDone);
-        assert!(
-            app.take_conversation_request().is_some(),
-            "stopping is a change too"
-        );
+        assert!(read(&mut app));
+    }
+
+    #[test]
+    fn a_listing_taken_before_a_delete_does_not_bring_the_row_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![]);
+        let key = SessionKey::new(Provider::Claude, "a");
+        let listed = || discovery(vec![session(Provider::Claude, "a", RuntimeState::Running)], true);
+        app.apply_discovery(Provider::Claude, Ok(listed()));
+
+        assert!(app.begin_quiet_refresh());
+        app.apply_deleted(key.clone(), Ok(()));
+        app.apply_discovery(Provider::Claude, Ok(listed()));
+        assert!(!app.sessions.contains_key(&key));
         app.absorb(AppEvent::RefreshDone);
-        assert!(app.take_conversation_request().is_none());
+
+        // A later listing is believed.
+        app.apply_discovery(Provider::Claude, Ok(listed()));
+        assert!(app.sessions.contains_key(&key));
     }
 
     /// The listing that confirms a started session replaces Starting with
