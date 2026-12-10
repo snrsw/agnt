@@ -560,6 +560,14 @@ impl App {
             .collect()
     }
 
+    /// Where a session's CLI should run: its own directory. A session agnt
+    /// no longer lists runs where agnt does, as everything did before.
+    pub fn session_cwd(&self, key: &SessionKey) -> PathBuf {
+        self.sessions
+            .get(key)
+            .map_or_else(|| PathBuf::from("."), |s| s.cwd.clone())
+    }
+
     pub fn selected_view(&self) -> Option<SessionView> {
         self.view_of(self.selected.as_ref()?)
     }
@@ -1510,7 +1518,7 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
                     let plan = if attaching {
                         adapter.attach(&key).await
                     } else {
-                        adapter.resume(&key).await
+                        adapter.resume(&key, &app.session_cwd(&key)).await
                     };
                     match plan {
                         Ok(plan) => {
@@ -1785,6 +1793,22 @@ mod tests {
         app.handle_key(code(KeyCode::Backspace));
         assert!(app.draft.buffer.is_empty());
         assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn a_session_runs_in_its_own_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = session(Provider::Claude, "a", RuntimeState::Stopped);
+        s.cwd = PathBuf::from("/Users/me/src/reed");
+        let app = app_with(&dir, vec![s]);
+        assert_eq!(
+            app.session_cwd(&SessionKey::new(Provider::Claude, "a")),
+            PathBuf::from("/Users/me/src/reed")
+        );
+        assert_eq!(
+            app.session_cwd(&SessionKey::new(Provider::Claude, "gone")),
+            PathBuf::from(".")
+        );
     }
 
     #[test]

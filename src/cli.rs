@@ -169,7 +169,10 @@ async fn run_command(paths: Paths, cmd: Command) -> anyhow::Result<ExitCode> {
 /// agnt has not seen the session, so metadata can be attached ahead of
 /// discovery; short IDs must match exactly one known session.
 fn resolve(paths: &Paths, id: &str) -> anyhow::Result<SessionKey> {
-    let app = App::load(paths);
+    resolve_in(&App::load(paths), id)
+}
+
+fn resolve_in(app: &App, id: &str) -> anyhow::Result<SessionKey> {
     let known = app.known_keys();
     match resolve_key(&known, id) {
         Ok(k) => Ok(k),
@@ -357,11 +360,12 @@ async fn new_session(
 }
 
 async fn attach_or_resume(paths: &Paths, id: &str, op: Operation) -> anyhow::Result<ExitCode> {
-    let key = resolve(paths, id)?;
+    let app = App::load(paths);
+    let key = resolve_in(&app, id)?;
     let adapter = providers::for_provider(key.provider);
     let plan = match op {
         Operation::Attach => adapter.attach(&key).await,
-        _ => adapter.resume(&key).await,
+        _ => adapter.resume(&key, &app.session_cwd(&key)).await,
     };
     match plan {
         Ok(plan) => {

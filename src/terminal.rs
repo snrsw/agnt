@@ -209,17 +209,15 @@ pub async fn handoff(
     gate: &InputGate,
     plan: &AttachPlan,
 ) -> io::Result<ExitStatus> {
+    // Checked before the terminal is handed over, so a failure is shown in
+    // the list rather than flashing past on the normal screen.
+    let mut cmd = command(plan)?;
     gate.pause();
     guard.release()?;
     // The list is gone once the terminal is released, so a note set in the
     // TUI would never be seen. Print it on the normal screen instead.
     print_note(&plan.note);
 
-    let mut cmd = tokio::process::Command::new(&plan.program);
-    cmd.args(&plan.args);
-    if let Some(dir) = &plan.cwd {
-        cmd.current_dir(dir);
-    }
     let result = cmd.status().await;
 
     let back = guard.reacquire();
@@ -236,17 +234,45 @@ fn print_note(note: &str) {
 
 /// Run a plan without a TUI (CLI subcommands): inherit stdio, wait, return status.
 pub async fn run_plan(plan: &AttachPlan) -> io::Result<ExitStatus> {
+    command(plan)?.status().await
+}
+
+/// The plan as a command. A directory that is gone is named as such: left
+/// to the spawn, it fails as a bare "No such file or directory", which reads
+/// as if the agent's CLI were missing.
+fn command(plan: &AttachPlan) -> io::Result<tokio::process::Command> {
     let mut cmd = tokio::process::Command::new(&plan.program);
     cmd.args(&plan.args);
     if let Some(dir) = &plan.cwd {
+        if !dir.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("the session's directory {} no longer exists", dir.display()),
+            ));
+        }
         cmd.current_dir(dir);
     }
-    cmd.status().await
+    Ok(cmd)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plan_whose_directory_is_gone_says_so() {
+        let plan = AttachPlan {
+            program: "/usr/bin/true".into(),
+            args: vec![],
+            cwd: Some("/nonexistent/agnt-test-dir".into()),
+            note: String::new(),
+        };
+        let err = command(&plan).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("/nonexistent/agnt-test-dir no longer exists")
+        );
+    }
 
     #[test]
     fn gate_pause_waits_for_reader_to_leave_io() {

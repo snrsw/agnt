@@ -414,12 +414,12 @@ impl Adapter for CodexAdapter {
         Err(self.unsupported(Operation::Attach, APP_SERVER_REASON))
     }
 
-    async fn resume(&self, key: &SessionKey) -> Result<AttachPlan, AdapterError> {
+    async fn resume(&self, key: &SessionKey, cwd: &Path) -> Result<AttachPlan, AdapterError> {
         let bin = self.bin(Operation::Resume)?;
         Ok(AttachPlan {
             program: bin.to_path_buf(),
             args: vec!["resume".into(), key.native_session_id.clone()],
-            cwd: None,
+            cwd: Some(cwd.to_path_buf()),
             note: "Reopening the saved conversation. Codex cannot say whether this thread is still running elsewhere, so check before you send a turn.".into(),
         })
     }
@@ -737,8 +737,9 @@ mod tests {
         let a = CodexAdapter::with_binary("/usr/bin/true");
         let key = SessionKey::new(Provider::Codex, "01a07697-25db-7b01-ad8b-1aa4ce86c953");
 
-        let plan = a.resume(&key).await.unwrap();
+        let plan = a.resume(&key, Path::new("/Users/me/src/api")).await.unwrap();
         assert_eq!(plan.args, vec!["resume", "01a07697-25db-7b01-ad8b-1aa4ce86c953"]);
+        assert_eq!(plan.cwd.as_deref(), Some(Path::new("/Users/me/src/api")));
 
         let caps = a.capabilities().await;
         assert!(caps.resume.is_supported());
