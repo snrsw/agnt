@@ -6,6 +6,9 @@ resource: https://github.com/snrsw/agnt/blob/main/src/terminal.rs
 tags: [operations, terminal]
 generated: { by: claude-opus-5-5, at: 2026-12-02T00:00:00Z }
 sources:
+  - id: app-rs
+    resource: https://github.com/snrsw/agnt/blob/main/src/app.rs
+    title: src/app.rs
   - id: terminal-rs
     resource: https://github.com/snrsw/agnt/blob/main/src/terminal.rs
     title: src/terminal.rs
@@ -45,7 +48,7 @@ agnt does not draw the agent's screen itself. It hands the whole terminal to the
 
 The note on how to come back is printed on the normal screen in step 1, because the list is no longer drawn after that.[^terminal-rs]
 
-**Resume runs in the directory the session was recorded in, not where agnt was started.** [Claude Code](/providers/claude-code.md) files a conversation under its project directory, and the resumed agent's tools act in whatever directory it runs in. When that directory no longer exists, agnt says so and keeps the terminal.[^terminal-rs]
+**Resume runs in the directory the session was recorded in, not where agnt was started.** [Claude Code](/providers/claude-code.md) files a conversation under its project directory, and the resumed agent's tools act in whatever directory it runs in. When agnt does not know the directory, resume runs where agnt does, as before. When the directory no longer exists, agnt says so and keeps the terminal.[^app-rs][^terminal-rs]
 
 The terminal is restored even when the child fails to start or agnt panics.
 
@@ -60,6 +63,7 @@ The terminal is restored even when the child fails to start or agnt panics.
 
 The session keeps running either way. [Codex](/providers/codex.md) supports resume only.
 
+[^app-rs]: src/app.rs
 [^terminal-rs]: src/terminal.rs
 [^claude-rs]: src/providers/claude.rs
 [^adr-0001]: ADR-0001, D4
