@@ -33,7 +33,7 @@ Rows sort by the group's rank, then by most recent activity, then by [session ke
 
 # Keeping it current
 
-**The list refreshes itself, so a session that starts waiting on you moves into "needs you" without `Ctrl+R`.**[^app-rs] It asks every 5 seconds while any session is live and every 30 seconds while none is. Only providers that can observe a session's state are asked on the timer ([Claude Code](/providers/claude-code.md)); [Codex](/providers/codex.md) rows are read from saved history and change only on a full refresh. The header says "refreshing" only for a refresh the user or an operation asked for, not for the timer's.
+**The list refreshes itself, so a session that starts waiting on you moves into "needs you" without `Ctrl+R`.**[^app-rs] It asks every 5 seconds while any session is working or waiting on you, and every 30 seconds otherwise; an idle session has finished its turn and does not change by itself. Only providers that can observe a session's state are asked on the timer ([Claude Code](/providers/claude-code.md)); [Codex](/providers/codex.md) rows are read from saved history and change only on a full refresh. The header says "refreshing" only for a refresh the user or an operation asked for, not for the timer's. When a refresh drops the selected row, the row below it is selected, or the one above at the end, so the cursor does not jump to the top.
 
 # What is folded away
 

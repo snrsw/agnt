@@ -97,6 +97,13 @@ impl RuntimeState {
                 | RuntimeState::Idle
         )
     }
+
+    /// Whether this state can change without the user doing anything: the
+    /// session is working, or waiting on the user. An idle session has
+    /// finished its turn, so the timer refreshes rarely for it.
+    pub fn is_active(self) -> bool {
+        self.is_live() && self != RuntimeState::Idle
+    }
 }
 
 /// User-assigned classification. Only the user changes it; a finished turn,
