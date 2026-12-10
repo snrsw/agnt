@@ -269,7 +269,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     if !app.query.is_empty() || app.mode == Mode::Search {
         second.push_str(&format!("  ·  search: {}_", app.query));
     }
-    if app.refreshing {
+    if app.refreshing && !app.refresh_quiet {
         second.push_str("  ·  refreshing");
     }
 
