@@ -48,7 +48,7 @@ pub fn command_line(argv: &[serde_json::Value]) -> String {
         .join(" ")
 }
 
-fn shell_quote(arg: &str) -> String {
+pub fn shell_quote(arg: &str) -> String {
     let plain = !arg.is_empty()
         && arg
             .chars()

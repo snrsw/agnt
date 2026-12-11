@@ -56,7 +56,15 @@ In every dialog, `Enter` confirms and `Esc` backs out.
 
 With a hook installed, a session that asks for permission shows the request on its row (`Needs approval: Bash cargo test`). `Enter` opens it: `y` allows, `n` denies, `Enter` leaves it to the session (attaching to a Claude session; a Codex session asks again in its own terminal), `Esc` leaves it waiting. A request too long to show whole on your screen can only be allowed in the session. When agnt is not running or not answering, while you are attached to a session, and for sessions started in agnt's shell mode, the hook decides nothing and the tool shows its own dialog as usual.
 
-agnt does not edit other tools' settings; add the hook yourself. For Claude Code, in `~/.claude/settings.json`:
+To turn it on, run:
+
+```sh
+agnt hook install
+```
+
+It adds the hook to your user settings for Claude Code (`~/.claude/settings.json`) and Codex (`~/.codex/hooks.json`), whichever are on this machine (name one to pick it: `agnt hook install codex`). It changes nothing else in those files, keeps their layout, adds the hook only once however often you run it, and leaves a file it cannot read as it is. **Codex then asks you to trust the new hook once: open `/hooks` in Codex and trust it.** `agnt hook uninstall` takes the hook out again, and `agnt doctor` shows where it is installed. `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are followed.
+
+If a settings file is a link into a store agnt cannot write (home-manager, for instance), `agnt hook install` says so and prints the lines to add there yourself:
 
 ```json
 {
@@ -68,17 +76,7 @@ agnt does not edit other tools' settings; add the hook yourself. For Claude Code
 }
 ```
 
-For Codex, in `~/.codex/hooks.json`, then trust it once with `/hooks` in Codex:
-
-```json
-{
-  "hooks": {
-    "PermissionRequest": [
-      { "hooks": [{ "type": "command", "command": "agnt hook permission codex" }] }
-    ]
-  }
-}
-```
+(`codex` in place of `claude` for Codex.)
 
 agnt holds a request only while it has your terminal's focus, and gives it back to the session the moment you switch away, or after 30 s if you don't open it.
 
@@ -125,4 +123,4 @@ Files live in the OS data directory for `agnt`, or in `AGNT_DATA_DIR`.
 | `sessions-cache.json` | List snapshot; safe to delete |
 | `approvals.sock` | Where the list takes permission requests while it runs; removed on exit |
 
-agnt never copies conversation text. `hide` removes a row from the list without deleting anything. `delete` removes the session for good, through the provider's own CLI.
+agnt never copies conversation text. Outside this directory it writes only when you run `agnt hook install` or `uninstall`, and then only its own hook entry in the tools' settings. `hide` removes a row from the list without deleting anything. `delete` removes the session for good, through the provider's own CLI.

@@ -27,8 +27,9 @@ sources:
 | A live session's branch and uncommitted work | git | Memory only, for the running TUI |
 | Permission requests waiting on the user | The session's tool | Memory only; `approvals.sock` exists only while the list runs ([Approve from the list](/operations/approve.md)) |
 | Settings and CLI paths | The user | `config.toml` (optional) |
+| The tools' hook settings | Each tool, edited by the user | The tool's own user settings; agnt adds or removes only its hook entry, and only on `agnt hook install` / `uninstall` ([Approve from the list](/operations/approve.md)) |
 
-**agnt never copies conversation text into its own files.**[^adr-0001] Files live in the OS data directory for `agnt`, or in `AGNT_DATA_DIR`.[^readme]
+**agnt never copies conversation text into its own files.**[^adr-0001] Files live in the OS data directory for `agnt`, or in `AGNT_DATA_DIR`.[^readme] **The only files outside it that agnt writes are the tools' hook settings, and only when the user asks it to.**
 
 # metadata.json
 

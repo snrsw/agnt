@@ -1,7 +1,7 @@
 ---
 type: Operation
 title: Approve from the list
-description: Answering a session's permission prompt from agnt's list, through the tools' own PermissionRequest hook, without attaching.
+description: Answering a session's permission prompt from agnt's list, through the tools' own PermissionRequest hook that `agnt hook install` adds, without attaching.
 resource: https://github.com/snrsw/agnt/blob/main/src/approval.rs
 tags: [operations, hooks, security]
 generated: { by: claude-opus-5-5, at: 2026-12-11T00:00:00Z }
@@ -12,6 +12,9 @@ sources:
   - id: app-rs
     resource: https://github.com/snrsw/agnt/blob/main/src/app.rs
     title: src/app.rs
+  - id: hook-setup-rs
+    resource: https://github.com/snrsw/agnt/blob/main/src/hook_setup.rs
+    title: src/hook_setup.rs
   - id: claude-hooks
     resource: https://code.claude.com/docs/en/hooks.md
     title: "Claude Code hooks: PermissionRequest"
@@ -22,7 +25,13 @@ sources:
 
 # What it is
 
-Claude Code and Codex both run a `PermissionRequest` hook just before they ask the user to approve a tool call. A hook can answer allow or deny, or print nothing, in which case the tool shows its own dialog.[^claude-hooks][^codex-hooks] `agnt hook permission claude` and `agnt hook permission codex` are that hook. **The user adds it to the tool's settings themselves; agnt never edits another tool's configuration.** Codex also asks the user to trust a new hook once, in `/hooks`.[^codex-hooks]
+Claude Code and Codex both run a `PermissionRequest` hook just before they ask the user to approve a tool call. A hook can answer allow or deny, or print nothing, in which case the tool shows its own dialog.[^claude-hooks][^codex-hooks] `agnt hook permission claude` and `agnt hook permission codex` are that hook. Codex also asks the user to trust a new hook once, in `/hooks`.[^codex-hooks]
+
+# Installing the hook
+
+**`agnt hook install` adds the hook to the user's own settings for each tool on the machine** (`settings.json` in Claude Code's config directory, `hooks.json` in Codex's), or for the tools named. Nothing happens to those files until the user runs it, and nothing else in them changes: other keys and hooks, their order, the file's indentation and its permissions stay; a settings file that is a link is changed where it points. Run again, it finds the hook already there, under any path to agnt, and adds nothing. A file that is not JSON, or whose `hooks` is not shaped as the tool documents, is left as it is, and one that cannot be written (such as a link into a read-only store managed by another tool) is reported with the lines to add by hand. The hook line names plain `agnt` when the `agnt` on `PATH` is the binary that ran the install, and that binary's full path otherwise. For Codex, a hook already written inline in `config.toml` counts as installed; agnt does not edit that file. agnt does not trust the hook in Codex on the user's behalf: Codex's review in `/hooks` stays the user's step.[^hook-setup-rs][^codex-hooks]
+
+`agnt hook uninstall` takes out exactly the entries that run agnt's hook, and any list or object that left empty. `agnt doctor` shows, per tool, where the hook is installed.
 
 # How a request travels
 
@@ -72,5 +81,6 @@ An open dialog holds its request for 90 s, then gives it back too and says so, s
 [^approval-rs]: src/approval.rs
 [^app-rs]: src/app.rs
 [^cli-rs]: src/cli.rs
+[^hook-setup-rs]: src/hook_setup.rs
 [^claude-hooks]: Claude Code hooks: PermissionRequest
 [^codex-hooks]: Codex hooks: PermissionRequest

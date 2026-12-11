@@ -157,6 +157,11 @@ pub struct Description {
 /// hidden.
 pub fn describe(tool: &str, input: &serde_json::Value) -> Description {
     use serde_json::Value;
+    // Fields in name order, whatever order the tool sent them in, so the
+    // same request always reads the same.
+    let mut input = input.clone();
+    input.sort_all_objects();
+    let input = &input;
     let tool = reveal(tool);
     let mut body = Vec::new();
     let Some(fields) = input.as_object() else {

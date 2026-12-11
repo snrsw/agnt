@@ -77,7 +77,7 @@ pub enum Command {
     Link { id: String, url: String },
     /// Show supported features, versions, and data locations
     Doctor,
-    /// Hooks for Claude Code and Codex to run; see the README
+    /// Let the list answer permission prompts: install or remove the hook
     Hook {
         #[command(subcommand)]
         hook: Hook,
@@ -86,8 +86,14 @@ pub enum Command {
 
 #[derive(Subcommand, Debug)]
 pub enum Hook {
-    /// PermissionRequest hook: let the agnt list answer the prompt. Prints
-    /// nothing, so the tool asks as usual, when no list is running.
+    /// Add the permission hook to Claude Code's and Codex's user settings
+    /// (both that are found, or the ones named)
+    Install { providers: Vec<Provider> },
+    /// Take agnt's permission hook out of those settings
+    Uninstall { providers: Vec<Provider> },
+    /// The PermissionRequest hook itself, run by the tool: let the agnt list
+    /// answer the prompt. Prints nothing, so the tool asks as usual, when no
+    /// list is running.
     Permission { provider: Provider },
 }
 
@@ -98,10 +104,14 @@ pub async fn run() -> anyhow::Result<ExitCode> {
     // or one written for a newer agnt: a failing hook shows an error in the
     // session, and denies the request where the hook is set to block on
     // failure.
-    // Help counts too: anything on standard output goes to the tool.
+    // Help counts too: anything on standard output goes to the tool. The
+    // tools write the request to a hook's standard input, so a person typing
+    // `agnt hook ...` at a terminal still sees the error or the help.
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        Err(_) if std::env::args().nth(1).as_deref() == Some("hook") => return Ok(ExitCode::SUCCESS),
+        Err(_) if std::env::args().nth(1).as_deref() == Some("hook") && !std::io::stdin().is_terminal() => {
+            return Ok(ExitCode::SUCCESS);
+        }
         Err(e) => e.exit(),
     };
     if let Some(Command::Hook {
@@ -109,6 +119,15 @@ pub async fn run() -> anyhow::Result<ExitCode> {
     }) = cli.command
     {
         return Ok(crate::approval::run_hook(Paths::resolve(), provider).await);
+    }
+    match &cli.command {
+        Some(Command::Hook {
+            hook: Hook::Install { providers },
+        }) => return Ok(crate::hook_setup::install(providers)),
+        Some(Command::Hook {
+            hook: Hook::Uninstall { providers },
+        }) => return Ok(crate::hook_setup::uninstall(providers)),
+        _ => {}
     }
     let paths = Paths::resolve().context("could not determine the data directory")?;
     match cli.command {
@@ -479,6 +498,7 @@ async fn doctor(paths: &Paths) -> anyhow::Result<ExitCode> {
             Ok(v) => println!("  version: {v}"),
             Err(e) => println!("  version: ✗ {e}"),
         }
+        println!("  approval hook: {}", crate::hook_setup::describe_state(p));
         let caps = adapter.capabilities().await;
         for op in Operation::ALL {
             match caps.get(op) {
