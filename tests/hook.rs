@@ -97,7 +97,7 @@ fn install_adds_the_hook_once_and_uninstall_takes_it_out() {
     let out = setup(home.path(), &["hook", "install"]);
     // Root refuses a build that another user owns, as it should; there is
     // nothing more to check then.
-    if is_root() && String::from_utf8_lossy(&out.stderr).contains("another user owns") {
+    if is_root() && String::from_utf8_lossy(&out.stderr).contains("owned by another user") {
         return;
     }
     assert!(out.status.success(), "{out:?}");

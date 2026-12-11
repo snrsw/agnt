@@ -57,39 +57,37 @@ fn hook_command(provider: Provider) -> Result<String, String> {
         (_, Some(on)) => (on, "agnt".to_string()),
         (_, None) => return Err("there is no `agnt` on your PATH for the hook to run.\n  Put agnt on your PATH and run this again".to_string()),
     };
-    // For plain `agnt`, the path PATH finds (a link, perhaps) is checked as
-    // well as the file it leads to: someone able to swap either swaps the hook.
-    let via = found.filter(|_| program == "agnt");
-    for path in via.iter().chain([&exe]) {
-        if let Some(why) = unsafe_place(path) {
-            return Err(format!(
-                "the hook would run {} on every permission prompt, and it is in a place {why}.\n  Put agnt in a directory only you can change, such as ~/.local/bin, and run this again",
-                path.display()
-            ));
-        }
+    // For plain `agnt`, the walk starts where PATH finds it, so every link
+    // on the way to the file is judged too.
+    let start = found.filter(|_| program == "agnt").unwrap_or_else(|| exe.clone());
+    if let Some((place, why)) = unsafe_place(&start) {
+        return Err(format!(
+            "the hook would run {} on every permission prompt, and {} is {why}.\n  Put agnt in a directory only you can change, such as ~/.local/bin, and run this again",
+            exe.display(),
+            place.display()
+        ));
     }
     Ok(format!("{program} hook permission {}", provider.as_str()))
 }
 
-/// Why `exe` is no place to run a hook from: it, or a directory above it,
-/// belongs to someone other than the user or root, or others may change it.
-/// That includes a sticky directory anyone may write, such as `/tmp`: once
-/// the file is gone, anyone may put one at the path the hook names. A
-/// sticky one only root and a group may write, such as the Nix store, is
-/// allowed: no one but root can take out what is already there.
+/// Where someone else could swap the binary at `path`, and why: a file,
+/// link or directory on the way to it that another user owns or that
+/// others may change. Links are followed a step at a time, so each place
+/// they pass through is judged. A sticky directory anyone may write
+/// (`/tmp`) is refused, since once the file is gone anyone may put one
+/// there; one only root and a group may write (the Nix store) is not.
 #[cfg(unix)]
-fn unsafe_place(exe: &Path) -> Option<&'static str> {
+fn unsafe_place(path: &Path) -> Option<(PathBuf, &'static str)> {
     use std::os::unix::fs::MetadataExt;
-    let me = crate::approval::uid();
-    for path in exe.ancestors().filter(|p| !p.as_os_str().is_empty()) {
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
-            return Some("agnt cannot check");
-        };
+    use std::path::Component;
+    type Found = (PathBuf, &'static str);
+    fn judge(path: &Path) -> Result<std::fs::Metadata, Found> {
+        let meta = std::fs::symlink_metadata(path).map_err(|_| (path.into(), "a place agnt cannot check"))?;
+        let me = crate::approval::uid();
         if meta.uid() != me && meta.uid() != 0 {
-            return Some("another user owns");
+            return Err((path.into(), "owned by another user"));
         }
-        // A link's own mode means nothing; who may replace it is decided
-        // by the directory above it, checked next.
+        // A link's own mode means nothing; the directory holding it decides.
         let mode = if meta.file_type().is_symlink() {
             0
         } else {
@@ -97,47 +95,40 @@ fn unsafe_place(exe: &Path) -> Option<&'static str> {
         };
         let store = mode & 0o1000 != 0 && mode & 0o002 == 0 && meta.uid() == 0;
         if mode & 0o022 != 0 && !store {
-            return Some("other users, or your group, can change");
+            return Err((path.into(), "changeable by other users or your group"));
         }
+        Ok(meta)
     }
-    None
+    fn walk(path: &Path, hops: &mut u8) -> Result<PathBuf, Found> {
+        let mut at = PathBuf::from("/");
+        judge(&at)?;
+        for part in path.components() {
+            match part {
+                Component::Normal(name) => {
+                    let next = at.join(name);
+                    if !judge(&next)?.file_type().is_symlink() {
+                        at = next;
+                        continue;
+                    }
+                    *hops += 1;
+                    let target = std::fs::read_link(&next).ok().filter(|_| *hops <= 40);
+                    let target = target.ok_or((next, "a place agnt cannot check"))?;
+                    at = walk(&at.join(target), hops)?;
+                }
+                Component::ParentDir => {
+                    at.pop();
+                }
+                _ => {}
+            }
+        }
+        Ok(at)
+    }
+    walk(path, &mut 0).err()
 }
 
 #[cfg(not(unix))]
-fn unsafe_place(_exe: &Path) -> Option<&'static str> {
+fn unsafe_place(_path: &Path) -> Option<(PathBuf, &'static str)> {
     None
-}
-
-/// A hook line split into words as a POSIX shell would: quotes and
-/// backslashes are taken out. Enough to find agnt in a line agnt wrote or
-/// one written by hand; nothing is expanded.
-fn shell_words(line: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut word: Option<String> = None;
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            c if c.is_whitespace() => words.extend(word.take()),
-            '\'' => {
-                let w = word.get_or_insert_with(String::new);
-                w.extend(chars.by_ref().take_while(|&c| c != '\''));
-            }
-            '"' => {
-                let w = word.get_or_insert_with(String::new);
-                while let Some(c) = chars.next() {
-                    match c {
-                        '"' => break,
-                        '\\' => w.extend(chars.next()),
-                        c => w.push(c),
-                    }
-                }
-            }
-            '\\' => word.get_or_insert_with(String::new).extend(chars.next()),
-            c => word.get_or_insert_with(String::new).push(c),
-        }
-    }
-    words.extend(word);
-    words
 }
 
 /// How a hook line runs agnt's permission hook for `provider`, if it does:
@@ -146,7 +137,7 @@ fn shell_words(line: &str) -> Vec<String> {
 /// Only such a line is agnt's to take out; one with more on it (a
 /// redirection, say) is the user's.
 fn agnt_line(command: &str, provider: Provider) -> Option<(String, bool)> {
-    let mut words = shell_words(command);
+    let mut words = shell_words::split(command).ok()?;
     let ours = words.len() >= 4
         && words[0].rsplit('/').next() == Some("agnt")
         && words[1..4] == ["hook", "permission", provider.as_str()];
@@ -154,10 +145,6 @@ fn agnt_line(command: &str, provider: Provider) -> Option<(String, bool)> {
         let alone = words.len() == 4;
         (words.swap_remove(0), alone)
     })
-}
-
-fn is_agnt_hook(command: &str, provider: Provider) -> bool {
-    agnt_line(command, provider).is_some()
 }
 
 /// Whether a hook line names an agnt that is surely gone: an absolute path
@@ -190,7 +177,7 @@ fn command_of(entry: &Value) -> Option<&str> {
 fn agnt_hooks(root: &Value, provider: Provider) -> Vec<String> {
     entries(root)
         .filter_map(command_of)
-        .filter(|c| is_agnt_hook(c, provider))
+        .filter(|c| agnt_line(c, provider).is_some())
         .map(str::to_string)
         .collect()
 }
@@ -451,7 +438,7 @@ fn has_inline_hook(toml: &str) -> bool {
         let unquoted = ['"', '\'']
             .iter()
             .find_map(|&q| value.strip_prefix(q)?.strip_suffix(q));
-        is_agnt_hook(unquoted.unwrap_or(value), Provider::Codex)
+        agnt_line(unquoted.unwrap_or(value), Provider::Codex).is_some()
     })
 }
 
@@ -502,7 +489,7 @@ fn each_tool(
         let result = match settings_file(provider) {
             None => Err("no home directory to find its settings in".to_string()),
             Some(path) if someone_elses(&path) => Err(format!(
-                "{} belongs to another user; run this as that user, not with sudo, so the file stays theirs",
+                "you are root, and {} is among another user's settings; run this as that user, not with sudo, so the file stays theirs",
                 path.display()
             )),
             Some(path) => act(provider, name, &path),
@@ -625,6 +612,10 @@ mod tests {
     const CMD: &str = "agnt hook permission claude";
 
     /// `install_into` with a hook line already worked out.
+    fn is_agnt_hook(command: &str, provider: Provider) -> bool {
+        agnt_line(command, provider).is_some()
+    }
+
     fn put(root: &mut Value, provider: Provider, command: &str) -> Result<Change, String> {
         install_into(root, provider, || Ok(command.to_string()))
     }
@@ -695,10 +686,6 @@ mod tests {
                 "{line}"
             );
         }
-        assert_eq!(
-            shell_words(r#"a "b \" c" d\ e 'f'g"#),
-            ["a", "b \" c", "d e", "fg"]
-        );
     }
 
     #[test]
@@ -871,7 +858,19 @@ mod tests {
         std::fs::set_permissions(open.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
         let link = open.path().join("agnt");
         std::os::unix::fs::symlink(&exe, &link).unwrap();
-        assert!(unsafe_place(&link).is_some());
+        let (place, _) = unsafe_place(&link).unwrap();
+        if unsafe_place(&target).is_none() {
+            assert_eq!(place, open.path(), "the place at fault is named");
+        }
+        // So is one met on the way, through a directory link or a second link.
+        let mine = tempfile::tempdir_in(&target).unwrap();
+        std::fs::set_permissions(mine.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin = mine.path().join("bin");
+        std::os::unix::fs::symlink(open.path(), &bin).unwrap();
+        assert!(unsafe_place(&bin.join("agnt")).is_some());
+        let second = mine.path().join("agnt");
+        std::os::unix::fs::symlink(&link, &second).unwrap();
+        assert!(unsafe_place(&second).is_some());
     }
 
     #[cfg(unix)]
