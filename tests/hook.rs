@@ -35,7 +35,6 @@ fn a_hook_line_agnt_cannot_read_decides_nothing() {
         &["hook", "permission", "gemini"][..],
         &["hook", "permission"],
         &["hook", "permission", "claude", "--later-flag"],
-        &["hook", "stop"],
         &["hook", "permission", "claude", "--help"],
     ] {
         let out = hook(args);
@@ -46,8 +45,10 @@ fn a_hook_line_agnt_cannot_read_decides_nothing() {
 
 #[test]
 fn other_mistyped_commands_still_fail() {
-    let out = hook(&["lsit"]);
-    assert!(!out.status.success());
+    for args in [&["lsit"][..], &["hook", "instal"], &["hook", "stop"]] {
+        let out = hook(args);
+        assert!(!out.status.success(), "{args:?}");
+    }
 }
 
 /// `agnt hook <args>` as a person runs it, with the tools' settings in

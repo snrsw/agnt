@@ -49,6 +49,14 @@ pub fn hook_command(provider: Provider) -> Result<String, String> {
     let on_path = find_in_absolute_path("agnt").and_then(|p| p.canonicalize().ok());
     let program = match this {
         Some(exe) if on_path.as_ref() != Some(&exe) => {
+            // agnt knows its hook by the name `agnt`; under another name it
+            // would add the hook again on every run and never take it out.
+            if exe.file_name().and_then(|n| n.to_str()) != Some("agnt") {
+                return Err(format!(
+                    "this agnt is {}, not named `agnt`, so the hook could not be found again to update or take out. Put it on your PATH as `agnt`, or name the file `agnt`, and run this again",
+                    exe.display()
+                ));
+            }
             if let Some(why) = unsafe_place(&exe) {
                 return Err(format!(
                     "this agnt ({}) is in a place {why}, and the hook would run it on every permission prompt. Put agnt where only you can change it, such as a directory on your PATH, and run this again",
@@ -226,11 +234,12 @@ fn in_order(root: &Value, provider: Provider) -> Option<String> {
 /// What `install_into` did.
 #[derive(Debug, PartialEq, Eq)]
 enum Change {
-    Added,
-    /// Entries named an agnt that is gone; each now runs this agnt, where
-    /// it stands, with its matcher and other settings. `was` is the first.
+    Added(String),
+    /// Entries named an agnt that is gone; each now runs `now`, where it
+    /// stands, with its matcher and other settings. `was` is the first.
     Replaced {
         was: String,
+        now: String,
     },
     /// The hook was there and working already.
     Present(String),
@@ -252,7 +261,10 @@ fn install_into(root: &mut Value, provider: Provider, command: &str) -> Result<C
         }
     }
     if let Some(was) = was {
-        return Ok(Change::Replaced { was });
+        return Ok(Change::Replaced {
+            was,
+            now: command.to_string(),
+        });
     }
     let file = root.as_object_mut().ok_or("the file is not a JSON object")?;
     let hooks = file
@@ -266,11 +278,18 @@ fn install_into(root: &mut Value, provider: Provider, command: &str) -> Result<C
         .as_array_mut()
         .ok_or("its `hooks.PermissionRequest` is not a list")?;
     groups.push(json!({ "hooks": [{ "type": "command", "command": command }] }));
-    Ok(Change::Added)
+    Ok(Change::Added(command.to_string()))
 }
 
-/// Take out every entry that runs agnt's hook for `provider`, then whatever
-/// that left empty. Returns how many it took out.
+/// Whether a hook line is agnt's hook and nothing else, so taking it out
+/// takes out nothing of the user's. A line that runs agnt among other
+/// commands is the user's own and is left for them.
+fn is_only_agnt_hook(command: &str, provider: Provider) -> bool {
+    is_agnt_hook(command, provider) && shell_words(command).len() == 4
+}
+
+/// Take out every entry that is agnt's hook alone, then whatever that left
+/// empty. Returns how many it took out.
 fn remove(root: &mut Value, provider: Provider) -> usize {
     let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
         return 0;
@@ -285,7 +304,7 @@ fn remove(root: &mut Value, provider: Provider) -> usize {
             continue;
         };
         let before = list.len();
-        list.retain(|h| !command_of(h).is_some_and(|c| is_agnt_hook(c, provider)));
+        list.retain(|h| !command_of(h).is_some_and(|c| is_only_agnt_hook(c, provider)));
         if list.len() < before {
             removed += before - list.len();
             if list.is_empty() {
@@ -378,7 +397,18 @@ impl SettingsFile {
             bytes.push(b'\n');
         }
         let permissions = std::fs::metadata(&real).ok().map(|m| m.permissions());
+        if permissions.as_ref().is_some_and(|p| p.readonly()) {
+            return Err(format!("{} is read-only; left as it is", real.display()));
+        }
         crate::storage::atomic::write_atomic_with(&real, &bytes, permissions).map_err(|e| {
+            // The reason alone: the path in the error may be a temporary
+            // file that was never made.
+            let e = match e {
+                crate::storage::StorageError::Io { source, .. } => {
+                    std::io::Error::from(source.kind()).to_string()
+                }
+                e => e.to_string(),
+            };
             if real == self.path {
                 format!("could not write {}: {e}", self.path.display())
             } else {
@@ -505,6 +535,22 @@ fn chosen(named: &[Provider]) -> (Vec<Provider>, Vec<Provider>) {
     })
 }
 
+/// Make sure the settings file at `path` runs agnt's hook for `provider`,
+/// and write it if that changed it.
+fn install_one(provider: Provider, path: &Path) -> Result<(Change, SettingsFile), String> {
+    let mut file = SettingsFile::load(path)?;
+    if let Some(found) = in_order(&file.value, provider) {
+        return Ok((Change::Present(found), file));
+    }
+    // Worked out only when there is something to write, so a working hook
+    // is reported as such wherever this agnt runs from.
+    let command = hook_command(provider)?;
+    let change = install_into(&mut file.value, provider, &command)
+        .map_err(|why| format!("{} was left as it is: {why}", path.display()))?;
+    file.save()?;
+    Ok((change, file))
+}
+
 /// `agnt hook install`: make sure each tool's user settings run the hook.
 pub fn install(named: &[Provider]) -> ExitCode {
     let (providers, missing) = chosen(named);
@@ -519,6 +565,7 @@ pub fn install(named: &[Provider]) -> ExitCode {
         }
     }
     if providers.is_empty() {
+        eprintln!("Neither Claude Code nor Codex was found; name one to add the hook anyway.");
         return ExitCode::FAILURE;
     }
     let mut failed = false;
@@ -534,46 +581,8 @@ pub fn install(named: &[Provider]) -> ExitCode {
             println!("{name}: already in {}", config.display());
             continue;
         }
-        let mut command = String::new();
-        let result = SettingsFile::load(&path).and_then(|mut file| {
-            if let Some(found) = in_order(&file.value, provider) {
-                return Ok((Change::Present(found), file));
-            }
-            // Worked out only when there is something to write, so a
-            // working hook is reported as such wherever this agnt runs from.
-            command = hook_command(provider)?;
-            let change = install_into(&mut file.value, provider, &command)
-                .map_err(|why| format!("{} was left as it is: {why}", path.display()))?;
-            file.save()?;
-            Ok((change, file))
-        });
-        let file = match result {
-            Ok((Change::Present(found), file)) => {
-                println!("{name}: already in {} (`{found}`)", path.display());
-                if provider == Provider::Codex {
-                    println!("  {CODEX_TRUST}; if you have not yet, open /hooks in Codex and trust it.");
-                }
-                file
-            }
-            Ok((change, file)) => {
-                changed = true;
-                match change {
-                    Change::Replaced { was } => println!(
-                        "{name}: `{was}` ran an agnt that is gone; replaced it with `{command}` in {}",
-                        path.display()
-                    ),
-                    _ => println!("{name}: added `{command}` to {}", path.display()),
-                }
-                if !command.starts_with("agnt ") {
-                    println!(
-                        "  It names this agnt by its path, since `agnt` on PATH is another one or none. If that path goes away, run `agnt hook install` again."
-                    );
-                }
-                if provider == Provider::Codex {
-                    println!("  {CODEX_TRUST}: open /hooks in Codex and trust this hook.");
-                }
-                file
-            }
+        let (change, file) = match install_one(provider, &path) {
+            Ok(done) => done,
             Err(e) => {
                 failed = true;
                 eprintln!("{name}: {e}");
@@ -590,6 +599,37 @@ pub fn install(named: &[Provider]) -> ExitCode {
                 continue;
             }
         };
+        let command = match change {
+            Change::Present(found) => {
+                println!("{name}: already in {} (`{found}`)", path.display());
+                if provider == Provider::Codex {
+                    println!("  {CODEX_TRUST}; if you have not yet, open /hooks in Codex and trust it.");
+                }
+                None
+            }
+            Change::Replaced { was, now } => {
+                println!(
+                    "{name}: `{was}` ran an agnt that is gone; replaced it with `{now}` in {}",
+                    path.display()
+                );
+                Some(now)
+            }
+            Change::Added(command) => {
+                println!("{name}: added `{command}` to {}", path.display());
+                Some(command)
+            }
+        };
+        if let Some(command) = command {
+            changed = true;
+            if !command.starts_with("agnt ") {
+                println!(
+                    "  It names this agnt by its path, since `agnt` on PATH is another one or none. If that path goes away, run `agnt hook install` again."
+                );
+            }
+            if provider == Provider::Codex {
+                println!("  {CODEX_TRUST}: open /hooks in Codex and trust this hook.");
+            }
+        }
         if provider == Provider::Claude
             && file.value.get("disableAllHooks").and_then(Value::as_bool) == Some(true)
         {
@@ -625,7 +665,7 @@ pub fn uninstall(named: &[Provider]) -> ExitCode {
         };
         if let Some(config) = inline_in_codex_config(provider) {
             println!(
-                "{name}: the hook is also in {}; agnt does not edit that file, so take it out there",
+                "{name}: {} runs the hook too; agnt does not edit that file, so take it out there",
                 config.display()
             );
         }
@@ -634,11 +674,20 @@ pub fn uninstall(named: &[Provider]) -> ExitCode {
             if removed > 0 {
                 file.save()?;
             }
-            Ok(removed)
+            Ok((removed, agnt_hooks(&file.value, provider)))
         });
         match result {
-            Ok(0) => println!("{name}: no agnt hook in {}", path.display()),
-            Ok(_) => println!("{name}: took the agnt hook out of {}", path.display()),
+            Ok((removed, left)) => {
+                if removed == 0 {
+                    println!("{name}: no agnt hook of its own in {}", path.display());
+                } else {
+                    println!("{name}: took the agnt hook out of {}", path.display());
+                }
+                // Lines that run agnt among other commands are the user's.
+                for line in left {
+                    println!("  Left `{line}` as it is, since it runs more than agnt; edit it yourself.");
+                }
+            }
             Err(e) => {
                 failed = true;
                 eprintln!("{name}: {e}");
@@ -739,7 +788,10 @@ mod tests {
         ]}});
         assert_eq!(
             install_into(&mut root, Provider::Claude, &mine),
-            Ok(Change::Replaced { was: gone("a") })
+            Ok(Change::Replaced {
+                was: gone("a"),
+                now: mine.clone()
+            })
         );
         assert_eq!(
             root,
@@ -766,7 +818,7 @@ mod tests {
         let (_dir, mine) = fake_agnt();
         assert_eq!(
             install_into(&mut root, Provider::Claude, &mine),
-            Ok(Change::Added)
+            Ok(Change::Added(mine.clone()))
         );
         assert_eq!(
             install_into(&mut root, Provider::Claude, "/other/agnt hook permission claude"),
@@ -794,6 +846,13 @@ mod tests {
         let mut theirs = json!({"hooks": {EVENT: [{"hooks": []}]}});
         assert_eq!(remove(&mut theirs, Provider::Codex), 0);
         assert_eq!(theirs, json!({"hooks": {EVENT: [{"hooks": []}]}}));
+        // A line that runs more than agnt is the user's own.
+        let line = "my-logger --tag x && agnt hook permission codex";
+        let mut theirs = json!({"hooks": {EVENT: [{"hooks": [{"type": "command", "command": line}]}]}});
+        let before = theirs.clone();
+        assert_eq!(remove(&mut theirs, Provider::Codex), 0);
+        assert_eq!(theirs, before);
+        assert_eq!(agnt_hooks(&theirs, Provider::Codex), [line]);
     }
 
     #[test]
@@ -899,6 +958,20 @@ mod tests {
         let mut file = SettingsFile::load(&path).unwrap();
         install_into(&mut file.value, Provider::Claude, CMD).unwrap();
         assert!(file.save().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_file_is_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let mut file = SettingsFile::load(&path).unwrap();
+        install_into(&mut file.value, Provider::Claude, CMD).unwrap();
+        assert!(file.save().unwrap_err().contains("read-only"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
     }
 

@@ -214,16 +214,11 @@ async fn run_command(paths: Paths, cmd: Command) -> anyhow::Result<ExitCode> {
 }
 
 /// Whether a command line that did not parse is one a tool ran as a hook:
-/// `agnt hook` and anything after it, but neither the subcommands a person
-/// runs nor anything typed at a terminal. A tool always writes the request
+/// `agnt hook permission` and anything after it, but nothing typed at a
+/// terminal and no other subcommand, so a script's typo still fails. A tool always writes the request
 /// to the hook's standard input, so that is never a terminal there.
 fn run_by_a_tool(mut args: impl Iterator<Item = String>, at_terminal: bool) -> bool {
-    !at_terminal
-        && args.next().as_deref() == Some("hook")
-        && !matches!(
-            args.next().as_deref(),
-            Some("install" | "uninstall" | "help" | "-h" | "--help")
-        )
+    !at_terminal && args.next().as_deref() == Some("hook") && args.next().as_deref() == Some("permission")
 }
 
 /// Resolve user text to one key. A fully qualified key is accepted even when
@@ -538,17 +533,15 @@ mod tests {
                 .collect::<Vec<_>>()
                 .into_iter()
         };
-        for tool in [
-            "hook permission gemini",
-            "hook stop",
-            "hook",
-            "hook permission claude --help",
-        ] {
+        for tool in ["hook permission gemini", "hook permission claude --help"] {
             assert!(run_by_a_tool(args(tool), false), "{tool}");
             // The same typed at a terminal is a person's mistake.
             assert!(!run_by_a_tool(args(tool), true), "{tool}");
         }
         for person in [
+            "hook instal",
+            "hook stop",
+            "hook",
             "hook install claud",
             "hook uninstall --x",
             "hook --help",
