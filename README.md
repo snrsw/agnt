@@ -66,7 +66,7 @@ It adds the hook to your user settings for Claude Code (`~/.claude/settings.json
 
 **Codex asks you to trust a new hook once: open `/hooks` in Codex and trust it.**
 
-- **Your settings stay.** Other settings and hooks, key order and indentation are kept; the rest comes back in JSON's usual form (inline arrays spread over lines, a key written twice kept once, as the tools read it). A file it cannot read or write is left as it is, and it says why.
+- **Your settings stay.** Other settings and hooks, key order and indentation are kept; the rest comes back in JSON's usual form (inline arrays spread over lines, numbers written plainly, a key written twice kept once, as the tools read it). A file it cannot read or write is left as it is, and it says why.
 - **Once.** Run it again and nothing changes. A hook already there is never rewritten; if it names an agnt that is no longer there (a cleaned build directory, say), `agnt hook install` and `agnt doctor` tell you how to replace it.
 - **The hook line** says plain `agnt`, so upgrades keep working, as long as the tools run with agnt on their PATH (one started from a desktop launcher may not have your shell's). Run an `agnt` that is not on your PATH, or have an entry ahead of it in PATH that is relative (such as `.`) or that others can write, and the line names the full path instead. Either way agnt, and every link on the way to it, must be somewhere only you can change: not `/tmp`, but the Nix store is fine.
 - **`agnt hook uninstall`** takes the hook out again; a line you wrote with more on it stays, and it tells you so. **`agnt doctor`** shows where it is installed.
