@@ -67,8 +67,8 @@ It adds the hook to your user settings for Claude Code (`~/.claude/settings.json
 **Codex asks you to trust a new hook once: open `/hooks` in Codex and trust it.**
 
 - **Your settings stay.** Other settings and hooks, key order and indentation are kept; JSON it rewrites comes back in the usual form (inline arrays spread over lines, escapes and numbers written plainly). A file it cannot read, or that is read-only, is left as it is, with the lines to add printed instead.
-- **Once.** Run it again and nothing changes. A hook already there is never rewritten; if it names an agnt that is no longer there (a cleaned build directory, say), `agnt doctor` tells you how to replace it.
-- **The hook line** says plain `agnt` when the `agnt` on your PATH is the one you ran, so upgrades keep working; Claude Code and Codex then need agnt on the PATH they run with (a tool started from a desktop launcher may not have your shell's PATH). Run an `agnt` that is not on your PATH and it names that binary's full path instead. Either way the binary must be somewhere only you can change (not `/tmp`).
+- **Once.** Run it again and nothing changes. A hook already there is never rewritten; if it names an agnt that is no longer there (a cleaned build directory, say), `agnt hook install` and `agnt doctor` tell you how to replace it.
+- **The hook line** says plain `agnt` when the `agnt` on your PATH is the one you ran, so upgrades keep working; Claude Code and Codex then need agnt on the PATH they run with (a tool started from a desktop launcher may not have your shell's PATH). Run an `agnt` that is not on your PATH and it names that binary's full path instead. Either way the binary, and the link PATH finds it through, must be somewhere only you can change (not `/tmp`); the Nix store is fine.
 - **`agnt hook uninstall`** takes the hook out again; a line you wrote with more on it stays, and it tells you so. **`agnt doctor`** shows where it is installed.
 
 If a settings file is a link into a store agnt cannot write (home-manager, for instance), `agnt hook install` says so and prints the lines to add there yourself:

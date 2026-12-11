@@ -46,7 +46,8 @@ fn settings_file(provider: Provider) -> Option<PathBuf> {
 /// runs it on every permission prompt.
 fn hook_command(provider: Provider) -> Result<String, String> {
     let this = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
-    let on_path = find_in_absolute_path("agnt").and_then(|p| p.canonicalize().ok());
+    let found = find_in_absolute_path("agnt");
+    let on_path = found.as_ref().and_then(|p| p.canonicalize().ok());
     let (exe, program) = match (this, on_path) {
         (Some(exe), on) if exe.file_name() == Some("agnt".as_ref()) && on.as_ref() != Some(&exe) => {
             let line = exe.to_str().map(codex::shell_quote);
@@ -56,7 +57,14 @@ fn hook_command(provider: Provider) -> Result<String, String> {
         (_, Some(on)) => (on, "agnt".to_string()),
         (_, None) => return Err("there is no `agnt` on your PATH for the hook to run.\n  Put agnt on your PATH and run this again".to_string()),
     };
-    if let Some(why) = unsafe_place(&exe) {
+    // For plain `agnt`, the path PATH finds (a link, perhaps) is checked as
+    // well as the file it leads to: someone able to swap either swaps the hook.
+    let via = found.filter(|_| program == "agnt");
+    let why = via
+        .as_deref()
+        .and_then(unsafe_place)
+        .or_else(|| unsafe_place(&exe));
+    if let Some(why) = why {
         return Err(format!(
             "the hook would run {} on every permission prompt, and it is in a place {why}.\n  Put agnt in a directory only you can change, such as ~/.local/bin, and run this again",
             exe.display()
@@ -67,20 +75,30 @@ fn hook_command(provider: Provider) -> Result<String, String> {
 
 /// Why `exe` is no place to run a hook from: it, or a directory above it,
 /// belongs to someone other than the user or root, or others may change it.
-/// That includes a sticky directory such as `/tmp`: once it is emptied,
-/// anyone may put a file at the path the hook names.
+/// That includes a sticky directory anyone may write, such as `/tmp`: once
+/// the file is gone, anyone may put one at the path the hook names. A
+/// sticky one only root and a group may write, such as the Nix store, is
+/// allowed: no one but root can take out what is already there.
 #[cfg(unix)]
 fn unsafe_place(exe: &Path) -> Option<&'static str> {
     use std::os::unix::fs::MetadataExt;
     let me = crate::approval::uid();
-    for path in exe.ancestors() {
-        let Ok(meta) = std::fs::metadata(path) else {
+    for path in exe.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
             return Some("agnt cannot check");
         };
         if meta.uid() != me && meta.uid() != 0 {
             return Some("another user owns");
         }
-        if meta.mode() & 0o022 != 0 {
+        // A link's own mode means nothing; who may replace it is decided
+        // by the directory above it, checked next.
+        let mode = if meta.file_type().is_symlink() {
+            0
+        } else {
+            meta.mode()
+        };
+        let store = mode & 0o1000 != 0 && mode & 0o002 == 0 && meta.uid() == 0;
+        if mode & 0o022 != 0 && !store {
             return Some("other users, or your group, can change");
         }
     }
@@ -303,7 +321,8 @@ impl SettingsFile {
 
     /// Write the value back where the file really is (through a link), with
     /// the file's own indentation, final newline and permissions.
-    fn save(&self) -> Result<(), String> {
+    /// `fix` is what to do in a tool such as home-manager that makes the file.
+    fn save(&self, fix: &str) -> Result<(), String> {
         let link = std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_symlink());
         let real = match self.path.canonicalize() {
             Ok(real) => real,
@@ -332,7 +351,7 @@ impl SettingsFile {
                 format!("{} {why}", self.path.display())
             } else {
                 format!(
-                    "{} links to {}, which {why}. If a tool such as home-manager makes it, add the hook there",
+                    "{} links to {}, which {why}. If a tool such as home-manager makes it, {fix} there",
                     self.path.display(),
                     real.display()
                 )
@@ -385,14 +404,22 @@ pub fn describe_state(provider: Provider) -> String {
         Provider::Codex => "; Codex runs it once you trust it in /hooks",
         Provider::Claude => "",
     };
-    match found.iter().find(|c| is_gone_hook(c, provider)).or(found.first()) {
-        Some(cmd) if is_gone_hook(cmd, provider) => format!(
-            "✗ `{cmd}` in {} names an agnt that is no longer there; `agnt hook uninstall {p}`, then `agnt hook install {p}`, replace it",
-            path.display()
-        ),
+    if let Some(gone) = found.iter().find(|c| is_gone_hook(c, provider)) {
+        return format!("✗ {}", gone_hook(gone, &path, provider));
+    }
+    match found.first() {
         Some(cmd) => format!("installed in {} (`{cmd}`){note}", path.display()),
         None => format!("not installed (`agnt hook install {p}` adds it)"),
     }
+}
+
+/// What to say about a hook line whose agnt is no longer there.
+fn gone_hook(command: &str, path: &Path, provider: Provider) -> String {
+    let p = provider.as_str();
+    format!(
+        "`{command}` in {} names an agnt that is no longer there; run `agnt hook uninstall {p}`, then `agnt hook install {p}`, to replace it",
+        path.display()
+    )
 }
 
 /// Codex also takes hooks written inline in its `config.toml`, as
@@ -524,12 +551,15 @@ pub fn install(named: &[Provider]) -> ExitCode {
             .map_err(|why| format!("{} was not changed: {why}", path.display()))?;
         let command = match change {
             Change::Present(found) => {
+                if let Some(gone) = found.iter().find(|c| is_gone_hook(c, provider)) {
+                    return Err(gone_hook(gone, path, provider));
+                }
                 println!("{name}: already in {} (`{}`)", path.display(), found[0]);
                 return Ok(());
             }
             Change::Added(command) => command,
         };
-        file.save().map_err(|e| {
+        file.save("add the hook").map_err(|e| {
             format!(
                 "{e}\n  The lines to add:\n  {}",
                 snippet(&command).replace('\n', "\n  ")
@@ -571,7 +601,7 @@ pub fn uninstall(named: &[Provider]) -> ExitCode {
         if remove(&mut file.value, provider) == 0 {
             println!("{name}: no line agnt added in {}", path.display());
         } else {
-            file.save()?;
+            file.save("take the hook out")?;
             println!("{name}: took the agnt hook out of {}", path.display());
         }
         let mut left: Vec<String> = agnt_hooks(&file.value, provider)
@@ -756,7 +786,7 @@ mod tests {
         std::fs::write(&empty, "").unwrap();
         let mut file = SettingsFile::load(&empty).unwrap();
         put(&mut file.value, Provider::Claude, CMD).unwrap();
-        file.save().unwrap();
+        file.save("add the hook").unwrap();
         assert!(std::fs::read_to_string(&empty).unwrap().ends_with("}\n"));
     }
 
@@ -787,7 +817,7 @@ mod tests {
 
         let mut file = SettingsFile::load(&link).unwrap();
         put(&mut file.value, Provider::Claude, CMD).unwrap();
-        file.save().unwrap();
+        file.save("add the hook").unwrap();
 
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         assert_eq!(
@@ -808,7 +838,7 @@ mod tests {
         std::os::unix::fs::symlink(dir.path().join("missing/target.json"), &link).unwrap();
         let mut file = SettingsFile::load(&link).unwrap();
         put(&mut file.value, Provider::Claude, CMD).unwrap();
-        assert!(file.save().is_err());
+        assert!(file.save("add the hook").is_err());
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
     }
 
@@ -831,6 +861,19 @@ mod tests {
         // Sticky does not help: once the file is gone, anyone may put one there.
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o1777)).unwrap();
         assert!(unsafe_place(&exe).is_some());
+        // A sticky store only root and a group may write, as Nix's is.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o1775)).unwrap();
+        let root_owned = crate::approval::uid() == 0;
+        if unsafe_place(&target).is_none() {
+            assert_eq!(unsafe_place(&exe).is_none(), root_owned);
+        }
+        // A link others can replace is no better than the file itself.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let open = tempfile::tempdir_in(&target).unwrap();
+        std::fs::set_permissions(open.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let link = open.path().join("agnt");
+        std::os::unix::fs::symlink(&exe, &link).unwrap();
+        assert!(unsafe_place(&link).is_some());
     }
 
     #[cfg(unix)]
@@ -869,7 +912,7 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
         let mut file = SettingsFile::load(&path).unwrap();
         put(&mut file.value, Provider::Claude, CMD).unwrap();
-        assert!(file.save().unwrap_err().contains("read-only"));
+        assert!(file.save("add the hook").unwrap_err().contains("read-only"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
     }
 

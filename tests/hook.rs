@@ -86,7 +86,9 @@ fn setup(home: &std::path::Path, args: &[&str]) -> std::process::Output {
 #[test]
 #[cfg(unix)]
 fn install_adds_the_hook_once_and_uninstall_takes_it_out() {
-    let home = tempfile::tempdir().unwrap();
+    // Not under /tmp, where anyone could swap the `agnt` on PATH, which
+    // install rightly refuses.
+    let home = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let settings = home.path().join("claude/settings.json");
     std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
     let theirs = "{\n  \"model\": \"opus\",\n  \"hooks\": {\n    \"PreToolUse\": []\n  }\n}\n";
