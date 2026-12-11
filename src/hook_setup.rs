@@ -60,15 +60,13 @@ fn hook_command(provider: Provider) -> Result<String, String> {
     // For plain `agnt`, the path PATH finds (a link, perhaps) is checked as
     // well as the file it leads to: someone able to swap either swaps the hook.
     let via = found.filter(|_| program == "agnt");
-    let why = via
-        .as_deref()
-        .and_then(unsafe_place)
-        .or_else(|| unsafe_place(&exe));
-    if let Some(why) = why {
-        return Err(format!(
-            "the hook would run {} on every permission prompt, and it is in a place {why}.\n  Put agnt in a directory only you can change, such as ~/.local/bin, and run this again",
-            exe.display()
-        ));
+    for path in via.iter().chain([&exe]) {
+        if let Some(why) = unsafe_place(path) {
+            return Err(format!(
+                "the hook would run {} on every permission prompt, and it is in a place {why}.\n  Put agnt in a directory only you can change, such as ~/.local/bin, and run this again",
+                path.display()
+            ));
+        }
     }
     Ok(format!("{program} hook permission {}", provider.as_str()))
 }
