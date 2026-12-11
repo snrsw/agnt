@@ -31,7 +31,7 @@ fn tool_name(provider: Provider) -> &'static str {
 
 /// The user's own hook file for `provider`: never a project's, which would
 /// reach only sessions started there.
-pub fn settings_file(provider: Provider) -> Option<PathBuf> {
+fn settings_file(provider: Provider) -> Option<PathBuf> {
     match provider {
         Provider::Claude => crate::transcript::default_claude_home().map(|h| h.join("settings.json")),
         Provider::Codex => codex::default_codex_home().map(|h| h.join("hooks.json")),
@@ -44,7 +44,7 @@ pub fn settings_file(provider: Provider) -> Option<PathBuf> {
 /// full path, so the hook runs the agnt that installed it. A full path is
 /// refused where someone else could swap the binary, since the tool runs it
 /// on every prompt.
-pub fn hook_command(provider: Provider) -> Result<String, String> {
+fn hook_command(provider: Provider) -> Result<String, String> {
     let this = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
     let on_path = find_in_absolute_path("agnt").and_then(|p| p.canonicalize().ok());
     let program = match this {
@@ -63,7 +63,10 @@ pub fn hook_command(provider: Provider) -> Result<String, String> {
                     exe.display()
                 ));
             }
-            codex::shell_quote(&exe.to_string_lossy())
+            let exe = exe
+                .to_str()
+                .ok_or("this agnt's path is not UTF-8, so no hook line can name it")?;
+            codex::shell_quote(exe)
         }
         Some(_) => "agnt".to_string(),
         None if on_path.is_some() => "agnt".to_string(),
@@ -144,7 +147,7 @@ fn names_agnt(word: &str) -> bool {
 /// Whether a hook line runs agnt's permission hook for `provider`, by
 /// whatever path to agnt it names, alone or among other commands (such as
 /// `env X=1` before it or a redirection after).
-pub fn is_agnt_hook(command: &str, provider: Provider) -> bool {
+fn is_agnt_hook(command: &str, provider: Provider) -> bool {
     let words = shell_words(command);
     words
         .windows(4)
@@ -225,7 +228,6 @@ fn install_into(
     if !found.is_empty() {
         return Ok(Change::Present(found));
     }
-    let command = command()?;
     let file = root.as_object_mut().ok_or("the file is not a JSON object")?;
     let hooks = file
         .entry("hooks")
@@ -237,6 +239,7 @@ fn install_into(
         .or_insert_with(|| json!([]))
         .as_array_mut()
         .ok_or("its `hooks.PermissionRequest` is not a list")?;
+    let command = command()?;
     groups.push(json!({ "hooks": [{ "type": "command", "command": command }] }));
     Ok(Change::Added(command))
 }
@@ -285,7 +288,8 @@ fn snippet(command: &str) -> String {
     serde_json::to_string_pretty(&root).unwrap_or_default()
 }
 
-/// A settings file as read: its text, to keep its layout, and its value.
+/// A settings file as read: its text, if it had any, to keep its layout,
+/// and its value.
 struct SettingsFile {
     path: PathBuf,
     text: Option<String>,
@@ -299,25 +303,21 @@ impl SettingsFile {
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(format!("could not read {}: {e}", path.display())),
         };
+        let text = text.filter(|t| !t.trim().is_empty());
         let value = match text.as_deref() {
-            Some(t) if !t.trim().is_empty() => serde_json::from_str(t).map_err(|e| {
+            Some(t) => serde_json::from_str(t).map_err(|e| {
                 format!(
                     "{} is not JSON agnt can read ({e}); left as it is",
                     path.display()
                 )
             })?,
-            _ => json!({}),
+            None => json!({}),
         };
         Ok(Self {
             path: path.to_path_buf(),
             text,
             value,
         })
-    }
-
-    /// The text it was read from, if it had any.
-    fn old_text(&self) -> Option<&str> {
-        self.text.as_deref().filter(|t| !t.trim().is_empty())
     }
 
     /// Write the value back where the file really is (through a link), with
@@ -341,12 +341,12 @@ impl SettingsFile {
             }
             Err(_) => self.path.clone(),
         };
-        let indent = self.old_text().map(indent_of).unwrap_or("  ");
+        let indent = self.text.as_deref().map(indent_of).unwrap_or("  ");
         let mut bytes = Vec::new();
         let formatter = serde_json::ser::PrettyFormatter::with_indent(indent.as_bytes());
         let mut ser = serde_json::Serializer::with_formatter(&mut bytes, formatter);
         serde::Serialize::serialize(&self.value, &mut ser).map_err(|e| e.to_string())?;
-        if self.old_text().is_none_or(|t| t.ends_with('\n')) {
+        if self.text.as_deref().is_none_or(|t| t.ends_with('\n')) {
             bytes.push(b'\n');
         }
         let permissions = std::fs::metadata(&real).ok().map(|m| m.permissions());
@@ -382,19 +382,18 @@ impl SettingsFile {
 fn indent_of(text: &str) -> &str {
     text.lines()
         .skip(1)
+        .filter(|l| !l.trim().is_empty())
         .map(|l| &l[..l.len() - l.trim_start().len()])
         .find(|w| !w.is_empty())
         .unwrap_or("  ")
 }
 
-/// What Codex still needs before it runs a hook it has not seen.
-const CODEX_TRUST: &str = "Codex runs it once you trust it in /hooks";
+/// Codex's step before it runs a hook it has not seen.
+const CODEX_TRUST: &str = "open /hooks in Codex and trust it, if you have not";
 
-/// The reminder of Codex's trust step, under an install line.
-fn print_codex_trust(provider: Provider) {
-    if provider == Provider::Codex {
-        println!("  {CODEX_TRUST}; if you have not yet, open /hooks in Codex and trust it.");
-    }
+/// Whether Claude Code's settings turn every hook off.
+fn hooks_off(file: &Value) -> bool {
+    file.get("disableAllHooks").and_then(Value::as_bool) == Some(true)
 }
 
 /// Where a provider's hook stands, for `agnt doctor`.
@@ -409,14 +408,15 @@ pub fn describe_state(provider: Provider) -> String {
         Ok(f) => f.value,
         Err(e) => return format!("✗ {}", e.trim_end_matches("; left as it is")),
     };
-    let trust = match provider {
-        Provider::Codex => format!("; {CODEX_TRUST}"),
-        Provider::Claude => String::new(),
-    };
     let found = agnt_hooks(&file, provider);
+    let note = match provider {
+        _ if hooks_off(&file) => "; but `disableAllHooks` is on there",
+        Provider::Codex => "; Codex runs it once you trust it in /hooks",
+        Provider::Claude => "",
+    };
     match (gone_note(&found, provider), found.first()) {
-        (Some(note), _) => format!("✗ in {}: {note}", path.display()),
-        (None, Some(cmd)) => format!("installed in {} (`{cmd}`{trust})", path.display()),
+        (Some(gone), _) => format!("✗ in {}: {gone}", path.display()),
+        (None, Some(cmd)) => format!("installed in {} (`{cmd}`){note}", path.display()),
         (None, None) => format!(
             "not installed (`agnt hook install {}` adds it)",
             provider.as_str()
@@ -494,18 +494,29 @@ fn chosen(named: &[Provider]) -> (Vec<Provider>, Vec<Provider>) {
     })
 }
 
-/// Make sure the settings file at `path` runs agnt's hook for `provider`,
-/// and write it if that changed it.
-fn install_one(provider: Provider, path: &Path) -> Result<(Change, SettingsFile), String> {
-    let mut file = SettingsFile::load(path)?;
-    // The hook line is worked out only when there is something to write,
-    // so a working hook is reported as such wherever this agnt runs from.
-    let change = install_into(&mut file.value, provider, || hook_command(provider))
-        .map_err(|why| format!("{} was left as it is: {why}", path.display()))?;
-    if !matches!(change, Change::Present(_)) {
-        file.save()?;
+/// Run `act` for each tool, with its name and settings file, printing what
+/// fails; the exit code says whether anything did.
+fn each_tool(
+    providers: Vec<Provider>,
+    mut act: impl FnMut(Provider, &str, &Path) -> Result<(), String>,
+) -> ExitCode {
+    let mut failed = false;
+    for provider in providers {
+        let name = tool_name(provider);
+        let result = match settings_file(provider) {
+            Some(path) => act(provider, name, &path),
+            None => Err("no home directory to find its settings in".to_string()),
+        };
+        if let Err(e) = result {
+            failed = true;
+            eprintln!("{name}: {e}");
+        }
     }
-    Ok((change, file))
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 /// `agnt hook install`: make sure each tool's user settings run the hook.
@@ -525,80 +536,57 @@ pub fn install(named: &[Provider]) -> ExitCode {
         eprintln!("Neither Claude Code nor Codex was found; name one to add the hook anyway.");
         return ExitCode::FAILURE;
     }
-    let mut failed = false;
     let mut changed = false;
-    for provider in providers {
-        let name = tool_name(provider);
-        let Some(path) = settings_file(provider) else {
-            eprintln!("{name}: no home directory to find its settings in");
-            failed = true;
-            continue;
-        };
+    let code = each_tool(providers, |provider, name, path| {
         if let Some(config) = inline_in_codex_config(provider) {
-            println!("{name}: already in {}", config.display());
-            print_codex_trust(provider);
-            continue;
+            println!("{name}: already in {} ({CODEX_TRUST})", config.display());
+            return Ok(());
         }
-        let (change, file) = match install_one(provider, &path) {
-            Ok(done) => done,
-            Err(e) => {
-                failed = true;
-                eprintln!("{name}: {e}");
-                // No lines to copy where the hook line itself was refused.
-                if let Ok(command) = hook_command(provider) {
-                    eprintln!(
-                        "  Add this to {} yourself, or to the file it is made from if a tool manages it:",
-                        path.display()
-                    );
-                    for line in snippet(&command).lines() {
-                        eprintln!("  {line}");
-                    }
-                }
-                continue;
-            }
-        };
-        match change {
+        let mut file = SettingsFile::load(path)?;
+        // The hook line is worked out only when there is something to write,
+        // so a working hook is reported as such wherever this agnt runs from.
+        let change = install_into(&mut file.value, provider, || hook_command(provider))
+            .map_err(|why| format!("{} was not changed: {why}", path.display()))?;
+        let command = match change {
             Change::Present(found) => {
                 println!("{name}: already in {} (`{}`)", path.display(), found[0]);
-                if let Some(note) = gone_note(&found, provider) {
-                    failed = true;
-                    eprintln!("  {note}");
-                }
+                return gone_note(&found, provider).map_or(Ok(()), Err);
             }
-            Change::Added(command) => {
-                changed = true;
-                println!("{name}: added `{command}` to {}", path.display());
-                if !command.starts_with("agnt ") {
-                    println!(
-                        "  It names this agnt by its path, since `agnt` on PATH is another one or none."
-                    );
-                }
-            }
+            Change::Added(command) => command,
+        };
+        file.save().map_err(|e| {
+            format!(
+                "{e}\n  Add this to it yourself, or to the file it is made from if a tool manages it:\n  {}",
+                snippet(&command).replace('\n', "\n  ")
+            )
+        })?;
+        changed = true;
+        println!("{name}: added `{command}` to {}", path.display());
+        if !command.starts_with("agnt ") {
+            println!("  It names this agnt by its path, since `agnt` on PATH is another one or none.");
         }
-        print_codex_trust(provider);
-        if provider == Provider::Claude
-            && file.value.get("disableAllHooks").and_then(Value::as_bool) == Some(true)
-        {
+        if provider == Provider::Claude && hooks_off(&file.value) {
             println!(
-                "  `disableAllHooks` is on in this file, so Claude Code runs no hooks until you turn it off."
+                "  `disableAllHooks` is on in {}, so no hook runs until you turn it off.",
+                path.display()
             );
         }
-    }
+        if provider == Provider::Codex {
+            println!("  To have Codex run it, {CODEX_TRUST}.");
+        }
+        Ok(())
+    });
     if changed {
         println!(
             "Sessions started from now on send their permission requests to the agnt list while it is open. `agnt hook uninstall` takes the hook out."
         );
     }
-    if failed {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    }
+    code
 }
 
 /// `agnt hook uninstall`: take agnt's hook out of each tool's user settings.
 pub fn uninstall(named: &[Provider]) -> ExitCode {
-    let providers = if named.is_empty() {
+    let providers: Vec<Provider> = if named.is_empty() {
         // Every tool, but one with no settings file is passed over quietly.
         Provider::ALL
             .into_iter()
@@ -607,50 +595,29 @@ pub fn uninstall(named: &[Provider]) -> ExitCode {
     } else {
         chosen(named).0
     };
-    let mut failed = false;
-    for provider in providers {
-        let name = tool_name(provider);
-        let Some(path) = settings_file(provider) else {
-            continue;
-        };
+    if providers.is_empty() {
+        println!("No Claude Code or Codex settings here, so nothing to take out.");
+    }
+    each_tool(providers, |provider, name, path| {
         if let Some(config) = inline_in_codex_config(provider) {
             println!(
                 "{name}: {} runs the hook too; agnt does not edit that file, so take it out there",
                 config.display()
             );
         }
-        let result = SettingsFile::load(&path).and_then(|mut file| {
-            let removed = remove(&mut file.value, provider);
-            if removed > 0 {
-                file.save()?;
-            }
-            Ok((removed, agnt_hooks(&file.value, provider)))
-        });
-        match result {
-            Ok((removed, left)) => {
-                if removed == 0 {
-                    println!("{name}: nothing to take out of {}", path.display());
-                } else {
-                    println!("{name}: took the agnt hook out of {}", path.display());
-                }
-                // Lines that run agnt among other commands are the user's.
-                for line in left {
-                    println!(
-                        "  Left `{line}` as it is, since it is more than agnt's hook line; edit it yourself."
-                    );
-                }
-            }
-            Err(e) => {
-                failed = true;
-                eprintln!("{name}: {e}");
-            }
+        let mut file = SettingsFile::load(path)?;
+        if remove(&mut file.value, provider) == 0 {
+            println!("{name}: nothing to take out of {}", path.display());
+        } else {
+            file.save()?;
+            println!("{name}: took the agnt hook out of {}", path.display());
         }
-    }
-    if failed {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    }
+        // Lines that run agnt among other commands are the user's.
+        for line in agnt_hooks(&file.value, provider) {
+            println!("  Left `{line}` as it is, since it is more than agnt's hook line; edit it yourself.");
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
