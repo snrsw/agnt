@@ -13,12 +13,14 @@
 //! - `git` / `github`: cwd git info and link enrichment
 //! - `workspace`: what git last said about live directories
 //! - `approval`: permission prompts answered from the list, through a hook
+//! - `hook_setup`: adding that hook to the tools' settings and taking it out
 
 pub mod app;
 pub mod approval;
 pub mod cli;
 pub mod git;
 pub mod github;
+pub mod hook_setup;
 pub mod model;
 pub mod providers;
 pub mod shell;

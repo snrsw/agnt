@@ -56,7 +56,22 @@ In every dialog, `Enter` confirms and `Esc` backs out.
 
 With a hook installed, a session that asks for permission shows the request on its row (`Needs approval: Bash cargo test`). `Enter` opens it: `y` allows, `n` denies, `Enter` leaves it to the session (attaching to a Claude session; a Codex session asks again in its own terminal), `Esc` leaves it waiting. A request too long to show whole on your screen can only be allowed in the session. When agnt is not running or not answering, while you are attached to a session, and for sessions started in agnt's shell mode, the hook decides nothing and the tool shows its own dialog as usual.
 
-agnt does not edit other tools' settings; add the hook yourself. For Claude Code, in `~/.claude/settings.json`:
+To turn it on, run:
+
+```sh
+agnt hook install
+```
+
+It adds the hook to your user settings for Claude Code (`~/.claude/settings.json`) and Codex (`~/.codex/hooks.json`), whichever are on this machine (name one to pick it: `agnt hook install codex`; `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are followed).
+
+**Codex asks you to trust a new hook once: open `/hooks` in Codex and trust it.**
+
+- **Your settings stay.** Other settings and hooks, key order and indentation are kept; the rest comes back in JSON's usual form (inline arrays spread over lines, numbers written plainly, a key written twice kept once, as the tools read it). A file it cannot read or write is left as it is, and it says why.
+- **Once.** Run it again and nothing changes. A hook already there is never rewritten; if it names an agnt that is no longer there (a cleaned build directory, say), `agnt hook install` and `agnt doctor` tell you how to replace it.
+- **The hook line** says plain `agnt`, so upgrades keep working, as long as the tools run with agnt on their PATH (one started from a desktop launcher may not have your shell's). Run an `agnt` that is not on your PATH, or have an entry ahead of it in PATH that is relative (such as `.`) or that others can write, and the line names the full path instead. Either way agnt, and every link on the way to it, must be somewhere only you can change: not `/tmp`, but the Nix store is fine.
+- **`agnt hook uninstall`** takes the hook out again; a line you wrote with more on it stays, and it tells you so. **`agnt doctor`** shows where it is installed.
+
+If a settings file is a link into a store agnt cannot write (home-manager, for instance), `agnt hook install` says so and prints the lines to add there yourself:
 
 ```json
 {
@@ -68,23 +83,13 @@ agnt does not edit other tools' settings; add the hook yourself. For Claude Code
 }
 ```
 
-For Codex, in `~/.codex/hooks.json`, then trust it once with `/hooks` in Codex:
-
-```json
-{
-  "hooks": {
-    "PermissionRequest": [
-      { "hooks": [{ "type": "command", "command": "agnt hook permission codex" }] }
-    ]
-  }
-}
-```
+(`codex` in place of `claude` for Codex.)
 
 agnt holds a request only while it has your terminal's focus, and gives it back to the session the moment you switch away, or after 30 s if you don't open it.
 
 **agnt needs your terminal to report focus.** In tmux, set `focus-events on`: without it agnt takes no requests and says so. A terminal that never reports focus counts as always focused, so while agnt is open a session in another terminal waits up to 30 s for the list before showing its own dialog.
 
-A request whose dialog you opened goes back after 90 s, and none is held longer than 120 s in all. If you set the hook's `timeout`, keep it above that (the default is 600 s), and don't set `onFailure` to block on this hook, since a failed or timed-out hook would then deny. Questions (`AskUserQuestion`) and plan approval (`ExitPlanMode`) always stay in the session. The hook finds agnt through its data directory, so set `AGNT_DATA_DIR` the same for both if you set it. Only the same user's agnt can answer: the socket is private and both ends check each other's user ID. The hook always exits 0 with no output, even on a hook line this agnt cannot read, so a typo or an older agnt never fails or denies a request.
+A request whose dialog you opened goes back after 90 s, and none is held longer than 120 s in all. If you set the hook's `timeout`, keep it above that (the default is 600 s), and don't set `onFailure` to block on this hook, since a failed or timed-out hook would then deny. Questions (`AskUserQuestion`) and plan approval (`ExitPlanMode`) always stay in the session. The hook finds agnt through its data directory, so set `AGNT_DATA_DIR` the same for both if you set it. Only the same user's agnt can answer: the socket is private and both ends check each other's user ID. The hook always exits 0 with no output, even on a `hook permission` line this agnt cannot read, so a typo or an older agnt never fails or denies a request; any other `agnt hook` line it does not know, run by a tool, exits 1, which the tools show as an error without denying.
 
 ### Shell mode
 
@@ -125,4 +130,4 @@ Files live in the OS data directory for `agnt`, or in `AGNT_DATA_DIR`.
 | `sessions-cache.json` | List snapshot; safe to delete |
 | `approvals.sock` | Where the list takes permission requests while it runs; removed on exit |
 
-agnt never copies conversation text. `hide` removes a row from the list without deleting anything. `delete` removes the session for good, through the provider's own CLI.
+agnt never copies conversation text. Outside this directory it writes only when you run `agnt hook install` or `uninstall`, and then only its own hook entry in the tools' settings. `hide` removes a row from the list without deleting anything. `delete` removes the session for good, through the provider's own CLI.

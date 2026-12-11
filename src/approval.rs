@@ -157,6 +157,11 @@ pub struct Description {
 /// hidden.
 pub fn describe(tool: &str, input: &serde_json::Value) -> Description {
     use serde_json::Value;
+    // Fields in name order, whatever order the tool sent them in, so the
+    // same request always reads the same.
+    let mut input = input.clone();
+    input.sort_all_objects();
+    let input = &input;
     let tool = reveal(tool);
     let mut body = Vec::new();
     let Some(fields) = input.as_object() else {
@@ -322,7 +327,7 @@ fn is_invisible(c: char) -> bool {
         | '\u{E0100}'..='\u{E01EF}')
 }
 
-fn uid() -> u32 {
+pub(crate) fn uid() -> u32 {
     // SAFETY: getuid has no preconditions and cannot fail.
     unsafe { libc::getuid() }
 }
@@ -737,6 +742,14 @@ mod tests {
         assert_eq!(deny["hookSpecificOutput"]["decision"]["behavior"], "deny");
         assert!(deny["hookSpecificOutput"]["decision"]["message"].is_string());
         assert_eq!(hook_output(Answer::Pass), None);
+    }
+
+    #[test]
+    fn fields_are_listed_in_name_order_whatever_order_they_came_in() {
+        let input: serde_json::Value =
+            serde_json::from_str(r#"{"zeta": "1", "alpha": "2", "mid": "3"}"#).unwrap();
+        let d = describe("Tool", &input);
+        assert_eq!(d.body, ["alpha: 2", "mid: 3", "zeta: 1"]);
     }
 
     #[test]

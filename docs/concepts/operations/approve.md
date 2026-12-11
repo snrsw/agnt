@@ -1,7 +1,7 @@
 ---
 type: Operation
 title: Approve from the list
-description: Answering a session's permission prompt from agnt's list, through the tools' own PermissionRequest hook, without attaching.
+description: Answering a session's permission prompt from agnt's list, through the tools' own PermissionRequest hook that `agnt hook install` adds, without attaching.
 resource: https://github.com/snrsw/agnt/blob/main/src/approval.rs
 tags: [operations, hooks, security]
 generated: { by: claude-opus-5-5, at: 2026-12-11T00:00:00Z }
@@ -12,6 +12,9 @@ sources:
   - id: app-rs
     resource: https://github.com/snrsw/agnt/blob/main/src/app.rs
     title: src/app.rs
+  - id: hook-setup-rs
+    resource: https://github.com/snrsw/agnt/blob/main/src/hook_setup.rs
+    title: src/hook_setup.rs
   - id: claude-hooks
     resource: https://code.claude.com/docs/en/hooks.md
     title: "Claude Code hooks: PermissionRequest"
@@ -22,7 +25,19 @@ sources:
 
 # What it is
 
-Claude Code and Codex both run a `PermissionRequest` hook just before they ask the user to approve a tool call. A hook can answer allow or deny, or print nothing, in which case the tool shows its own dialog.[^claude-hooks][^codex-hooks] `agnt hook permission claude` and `agnt hook permission codex` are that hook. **The user adds it to the tool's settings themselves; agnt never edits another tool's configuration.** Codex also asks the user to trust a new hook once, in `/hooks`.[^codex-hooks]
+Claude Code and Codex both run a `PermissionRequest` hook just before they ask the user to approve a tool call. A hook can answer allow or deny, or print nothing, in which case the tool shows its own dialog.[^claude-hooks][^codex-hooks] `agnt hook permission claude` and `agnt hook permission codex` are that hook. Codex also asks the user to trust a new hook once, in `/hooks`.[^codex-hooks]
+
+# Installing the hook
+
+**`agnt hook install` adds the hook to the user's own settings for each tool on the machine** (`settings.json` in Claude Code's config directory, `hooks.json` in Codex's), or for the tools named. Nothing happens to those files until the user runs it.
+
+- **Only agnt's entry changes.** Other keys and hooks, their order, the indentation, final newline and permissions stay; numbers and inline arrays come back in JSON's usual form, and a key written twice keeps its last value, as the tools read it. A link is changed where it points; a link to nothing, something other than a regular file (a link to `/dev/null`, say), a read-only file, a file that is not JSON and a `hooks` not shaped as the tool documents are left alone, with the lines to add by hand printed where it can.
+- **It adds the hook once.** A line that starts with agnt's hook, under any path to agnt and with anything after it, counts as installed, and nothing already there is changed. When such a line names an absolute path to an agnt that is gone (a cleaned build directory, say), `agnt hook install` fails and `agnt doctor` reports it, each saying how to replace it; a path the shell expands (`$HOME/...`) is not judged.
+- **The hook line** gives the full path when this binary is a file named `agnt` that is not the `agnt` on `PATH`, so the hook runs the agnt that installed it, and when an entry ahead of agnt's in `PATH` is relative (`.`, or an empty one, which would find a file in the project the tool runs in) or one others can write, through which plain `agnt` could find another file first. Otherwise it says plain `agnt`, so upgrades keep working, and a wrapper script named `agnt` (as some packages install) works too, as long as agnt is on the `PATH` the tool runs with. It is worked out only when there is something to write.
+- **Who can change what the hook runs.** The tool runs that path on every permission prompt, so, whichever the line names, **the install is refused if any file, link or directory on the way to the binary is another user's, or can be changed by other users or the user's group**, and the message names it. For plain `agnt` the way starts where `PATH` finds it, and each link is followed a step at a time. A sticky directory anyone may write (`/tmp`) counts as changeable, since once the file is gone anyone may put one there; one only root and a group may write (the Nix store) does not. Run as root on another user's settings (as with `sudo`), install and uninstall refuse, since the file would become root's.
+- **Codex.** A line in `config.toml`, not commented out, that mentions `agnt hook permission codex` counts as installed; agnt does not edit that file. agnt does not trust the hook in Codex for the user: the review in `/hooks` stays the user's step.[^hook-setup-rs][^codex-hooks]
+
+`agnt hook uninstall` takes out agnt's own lines, and any list or object that left empty; a line with more on it, and a hook in Codex's `config.toml`, are left to the user, and uninstall then fails, naming where the hook still runs. `agnt doctor` shows where the hook is installed for each tool, and says so when it runs an agnt that is gone. Only `agnt hook permission` is run by a tool, so only a mistake in it, with the request on its standard input, stays silent. Any other `agnt hook` line run that way fails with exit 1, which the tools show without denying the request (2 would deny it in Claude Code); typed at a terminal, a mistake fails as any other does.
 
 # How a request travels
 
@@ -66,11 +81,12 @@ An open dialog holds its request for 90 s, then gives it back too and says so, s
 * **One list answers.** A second agnt finds the socket taken, says so in the footer, and leaves the requests to the first for as long as it runs; started again after the first quits, it answers them. A list removes only the socket it made.
 * **The user's own processes are trusted**, as they already are to edit the tools' settings: anything running as the user could post a request to the list, or listen in agnt's place while it is not running.
 * **The hook and the list must agree on the data directory.** A hook run with a different `AGNT_DATA_DIR` finds no list and decides nothing.
-* **A hook never denies by failing.** Whatever goes wrong in it exits 0 with no output, including a hook line agnt cannot read (a mistyped provider, or one written for a newer agnt), since a failing hook shows an error in the session, and Claude Code denies the request when a `PermissionRequest` hook set to block on failure fails.[^cli-rs][^claude-hooks]
+* **A hook never denies by failing.** Whatever goes wrong in it exits 0 with no output, including a hook line agnt cannot read (a mistyped provider, or one written for a newer agnt) when its standard input is not a terminal, as it never is under a tool, since a failing hook shows an error in the session, and Claude Code denies the request when a `PermissionRequest` hook set to block on failure fails.[^cli-rs][^claude-hooks]
 * Nothing is stored; a request lives in memory while its hook waits. A request larger than 1 MiB is left to the tool.
 
 [^approval-rs]: src/approval.rs
 [^app-rs]: src/app.rs
 [^cli-rs]: src/cli.rs
+[^hook-setup-rs]: src/hook_setup.rs
 [^claude-hooks]: Claude Code hooks: PermissionRequest
 [^codex-hooks]: Codex hooks: PermissionRequest

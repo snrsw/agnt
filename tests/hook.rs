@@ -35,7 +35,6 @@ fn a_hook_line_agnt_cannot_read_decides_nothing() {
         &["hook", "permission", "gemini"][..],
         &["hook", "permission"],
         &["hook", "permission", "claude", "--later-flag"],
-        &["hook", "stop"],
         &["hook", "permission", "claude", "--help"],
     ] {
         let out = hook(args);
@@ -46,6 +45,80 @@ fn a_hook_line_agnt_cannot_read_decides_nothing() {
 
 #[test]
 fn other_mistyped_commands_still_fail() {
-    let out = hook(&["lsit"]);
+    for args in [&["lsit"][..], &["hook", "instal"], &["hook", "stop"]] {
+        let out = hook(args);
+        assert!(!out.status.success(), "{args:?}");
+    }
+    // Run by a tool, a hook line agnt does not know fails without the exit
+    // code (2) that would deny the request.
+    assert_eq!(hook(&["hook", "permision", "claude"]).status.code(), Some(1));
+}
+
+/// `agnt hook <args>` as a person runs it, with the tools' settings in
+/// `home` and an `agnt` on PATH that is this build.
+#[cfg(unix)]
+fn setup(home: &std::path::Path, args: &[&str]) -> std::process::Output {
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let agnt = bin.join("agnt");
+    if !agnt.exists() {
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_agnt"), &agnt).unwrap();
+    }
+    Command::new(env!("CARGO_BIN_EXE_agnt"))
+        .args(args)
+        .env("HOME", home)
+        .env("CLAUDE_CONFIG_DIR", home.join("claude"))
+        .env("CODEX_HOME", home.join("codex"))
+        .env("AGNT_DATA_DIR", home.join("data"))
+        .env("PATH", &bin)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[test]
+#[cfg(unix)]
+fn install_adds_the_hook_once_and_uninstall_takes_it_out() {
+    // Not under /tmp, where anyone could swap the `agnt` on PATH, which
+    // install rightly refuses.
+    let home = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let settings = home.path().join("claude/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let theirs = "{\n  \"model\": \"opus\",\n  \"hooks\": {\n    \"PreToolUse\": []\n  }\n}\n";
+    std::fs::write(&settings, theirs).unwrap();
+
+    let out = setup(home.path(), &["hook", "install"]);
+    // A build in a place others own or can change is refused, as it should
+    // be (root's build here is another user's); nothing more to check then.
+    if String::from_utf8_lossy(&out.stderr).contains("on every permission prompt, and") {
+        return;
+    }
+    assert!(out.status.success(), "{out:?}");
+    let once = std::fs::read_to_string(&settings).unwrap();
+    assert!(
+        once.contains("\"command\": \"agnt hook permission claude\""),
+        "{once}"
+    );
+    assert!(
+        once.starts_with("{\n  \"model\": \"opus\",\n  \"hooks\": {\n    \"PreToolUse\": [],"),
+        "{once}"
+    );
+    // No Codex here: it is skipped and said so, not created.
+    assert!(!home.path().join("codex").exists());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Codex: not found here"));
+
+    assert!(setup(home.path(), &["hook", "install"]).status.success());
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), once);
+
+    assert!(setup(home.path(), &["hook", "uninstall"]).status.success());
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), theirs);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_mistyped_install_fails_out_loud_even_without_a_terminal() {
+    let home = tempfile::tempdir().unwrap();
+    let out = setup(home.path(), &["hook", "install", "claud"]);
     assert!(!out.status.success());
+    assert!(!out.stderr.is_empty());
 }

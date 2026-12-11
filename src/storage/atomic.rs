@@ -6,6 +6,16 @@ use super::StorageError;
 /// Write `bytes` to a temp file in the target's directory, fsync it, then
 /// rename over `path`. A failure at any step leaves the previous file intact.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    write_atomic_with(path, bytes, None)
+}
+
+/// `write_atomic` that gives the new file `permissions` instead of the temp
+/// file's owner-only mode, for a file someone else made and set up.
+pub fn write_atomic_with(
+    path: &Path,
+    bytes: &[u8],
+    permissions: Option<std::fs::Permissions>,
+) -> Result<(), StorageError> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -19,6 +29,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
         .map_err(|e| StorageError::io(dir, e))?;
     tmp.write_all(bytes)
         .map_err(|e| StorageError::io(tmp.path(), e))?;
+    if let Some(p) = permissions {
+        tmp.as_file()
+            .set_permissions(p)
+            .map_err(|e| StorageError::io(tmp.path(), e))?;
+    }
     tmp.as_file()
         .sync_all()
         .map_err(|e| StorageError::io(tmp.path(), e))?;
