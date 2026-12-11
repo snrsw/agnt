@@ -745,6 +745,14 @@ mod tests {
     }
 
     #[test]
+    fn fields_are_listed_in_name_order_whatever_order_they_came_in() {
+        let input: serde_json::Value =
+            serde_json::from_str(r#"{"zeta": "1", "alpha": "2", "mid": "3"}"#).unwrap();
+        let d = describe("Tool", &input);
+        assert_eq!(d.body, ["alpha: 2", "mid: 3", "zeta: 1"]);
+    }
+
+    #[test]
     fn nested_fields_are_listed_one_by_one() {
         let d = describe(
             "MultiEdit",
