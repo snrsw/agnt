@@ -88,9 +88,15 @@ pub enum Command {
 pub enum Hook {
     /// Add the permission hook to Claude Code's and Codex's user settings
     /// (every one found, or those named)
-    Install { providers: Vec<Provider> },
+    Install {
+        /// The tools to add it to (default: every one found)
+        providers: Vec<Provider>,
+    },
     /// Take agnt's permission hook out of those settings
-    Uninstall { providers: Vec<Provider> },
+    Uninstall {
+        /// The tools to take it out of (default: every one found)
+        providers: Vec<Provider>,
+    },
     /// The PermissionRequest hook itself, run by the tool: let the agnt list
     /// answer the prompt. Prints nothing, so the tool asks as usual, when no
     /// list is running.

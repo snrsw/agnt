@@ -38,35 +38,39 @@ fn settings_file(provider: Provider) -> Option<PathBuf> {
     }
 }
 
-/// The hook line as the tool will run it: this binary's full path when it
-/// is named `agnt` and is not the `agnt` on `PATH`, so the hook runs the
-/// agnt that installed it; plain `agnt` otherwise, so the line keeps working
-/// across upgrades (and through a wrapper script named `agnt`). Either way
-/// the binary is refused where someone else could swap it, since the tool
-/// runs it on every permission prompt.
+/// The hook line as the tool will run it. Plain `agnt` keeps working
+/// across upgrades and through a wrapper script, so it is used when `agnt`
+/// on `PATH` is what runs; the full path is used for an agnt run from
+/// elsewhere, and when `PATH` has a relative entry, through which plain
+/// `agnt` could find a file in the project the tool runs in. Either way the
+/// binary is refused where someone else could swap it, since the tool runs
+/// it on every permission prompt.
 fn hook_command(provider: Provider) -> Result<String, String> {
     let this = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
     let found = find_in_absolute_path("agnt");
     let on_path = found.as_ref().and_then(|p| p.canonicalize().ok());
-    let (exe, program) = match (this, on_path) {
-        (Some(exe), on) if exe.file_name() == Some("agnt".as_ref()) && on.as_ref() != Some(&exe) => {
-            let line = exe.to_str().map(codex::shell_quote);
-            let line = line.ok_or("this agnt's path is not UTF-8, so no hook line can name it")?;
-            (exe, line)
-        }
-        (_, Some(on)) => (on, "agnt".to_string()),
+    let relative =
+        std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| !d.is_absolute()));
+    let (binary, by_path) = match (this, found) {
+        (Some(exe), _) if exe.file_name() == Some("agnt".as_ref()) && on_path.as_ref() != Some(&exe) => (exe, true),
+        (_, Some(found)) => (found, relative),
         (_, None) => return Err("there is no `agnt` on your PATH for the hook to run.\n  Put agnt on your PATH and run this again".to_string()),
     };
-    // For plain `agnt`, the walk starts where PATH finds it, so every link
-    // on the way to the file is judged too.
-    let start = found.filter(|_| program == "agnt").unwrap_or_else(|| exe.clone());
-    if let Some((place, why)) = unsafe_place(&start) {
+    // From where PATH finds it, so every link on the way is judged too.
+    if let Some((place, why)) = unsafe_place(&binary) {
         return Err(format!(
             "the hook would run {} on every permission prompt, and {} is {why}.\n  Put agnt in a directory only you can change, such as ~/.local/bin, and run this again",
-            exe.display(),
+            binary.display(),
             place.display()
         ));
     }
+    let program = match by_path {
+        false => "agnt".to_string(),
+        true => binary
+            .to_str()
+            .map(codex::shell_quote)
+            .ok_or("agnt's path is not UTF-8, so no hook line can name it")?,
+    };
     Ok(format!("{program} hook permission {}", provider.as_str()))
 }
 
@@ -398,18 +402,24 @@ pub fn describe_state(provider: Provider) -> String {
     }
 }
 
-/// What to say about a hook line whose agnt is no longer there.
+/// What to say about a hook line whose agnt is no longer there. Uninstall
+/// takes out only a line agnt wrote; one with more on it is the user's.
 fn gone_hook(command: &str, path: &Path, provider: Provider) -> String {
     let p = provider.as_str();
+    let fix = match agnt_line(command, provider) {
+        Some((_, true)) => {
+            format!("run `agnt hook uninstall {p}`, then `agnt hook install {p}`, to replace it")
+        }
+        _ => "change it there".to_string(),
+    };
     format!(
-        "`{command}` in {} names an agnt that is no longer there; run `agnt hook uninstall {p}`, then `agnt hook install {p}`, to replace it",
+        "`{command}` in {} names an agnt that is no longer there; {fix}",
         path.display()
     )
 }
 
-/// Codex also takes hooks written inline in its `config.toml`, as
-/// `command = "..."` lines. agnt does not edit that file, but a hook found
-/// there must not be added twice.
+/// Codex also takes hooks written in its `config.toml`. agnt does not edit
+/// that file, but a hook found there must not be added twice.
 fn inline_in_codex_config(provider: Provider) -> Option<PathBuf> {
     if provider != Provider::Codex {
         return None;
@@ -419,40 +429,25 @@ fn inline_in_codex_config(provider: Provider) -> Option<PathBuf> {
     has_inline_hook(&text).then_some(config)
 }
 
-/// Finds a hook written in the form Codex documents, a `command = "..."`
-/// line of its own. A hook written as an inline table on one line is not
-/// seen, so `install` would add a second one to `hooks.json`; reading TOML
-/// properly would take a parser for this one check.
+/// Whether a line not commented out mentions agnt's Codex hook. Rough,
+/// but it only keeps `install` from adding a second hook.
 fn has_inline_hook(toml: &str) -> bool {
-    toml.lines().any(|line| {
-        let line = line.trim_start();
-        let Some(value) = line
-            .strip_prefix("command")
-            .map(str::trim_start)
-            .and_then(|r| r.strip_prefix('='))
-        else {
-            return false;
-        };
-        // A `#` inside a quoted command is rare enough to ignore.
-        let value = value.split('#').next().unwrap_or_default().trim();
-        let unquoted = ['"', '\'']
-            .iter()
-            .find_map(|&q| value.strip_prefix(q)?.strip_suffix(q));
-        agnt_line(unquoted.unwrap_or(value), Provider::Codex).is_some()
-    })
+    toml.lines()
+        .any(|l| !l.trim_start().starts_with('#') && l.contains("agnt hook permission codex"))
 }
 
-/// Whether root is about to write a settings file (or, for a new one, into
-/// a directory) that another user owns: the file would end up root's, and
-/// the tool could no longer write its own settings.
+/// Whether root is about to write among another user's settings: the file,
+/// or the directory it is or would be in, is theirs. The file would end up
+/// root's, and the tool could no longer write its own settings.
 #[cfg(unix)]
 fn someone_elses(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     crate::approval::uid() == 0
         && path
             .ancestors()
-            .find_map(|p| std::fs::metadata(p).ok())
-            .is_some_and(|m| m.uid() != 0)
+            .filter_map(|p| std::fs::metadata(p).ok())
+            .take(2)
+            .any(|m| m.uid() != 0)
 }
 
 #[cfg(not(unix))]
@@ -553,7 +548,7 @@ pub fn install(named: &[Provider]) -> ExitCode {
         changed = true;
         println!("{name}: added `{command}` to {}", path.display());
         if !command.starts_with("agnt ") {
-            println!("  It names this agnt by its path, since `agnt` on PATH is another one or none.");
+            println!("  It names agnt by its full path, since plain `agnt` could run another one.");
         }
         if file.value.get("disableAllHooks") == Some(&Value::Bool(true)) {
             println!(
@@ -584,7 +579,7 @@ pub fn uninstall(named: &[Provider]) -> ExitCode {
     each_tool(providers, |provider, name, path| {
         let mut file = SettingsFile::load(path)?;
         if remove(&mut file.value, provider) == 0 {
-            println!("{name}: no line agnt added in {}", path.display());
+            println!("{name}: no agnt hook in {}, nothing to take out", path.display());
         } else {
             file.save("take the hook out")?;
             println!("{name}: took the agnt hook out of {}", path.display());
@@ -776,17 +771,15 @@ mod tests {
     }
 
     #[test]
-    fn inline_codex_hooks_are_found_only_in_a_command() {
+    fn hooks_in_codex_config_are_found() {
         assert!(has_inline_hook(
             "[[hooks.PermissionRequest.hooks]]\ncommand = \"agnt hook permission codex\" # mine\n"
         ));
         assert!(!has_inline_hook("# command = \"agnt hook permission codex\"\n"));
-        assert!(!has_inline_hook("note = \"see agnt hook permission codex\"\n"));
-        assert!(!has_inline_hook("command = \"x\" # agnt hook permission codex\n"));
-        // Not seen: the inline-table form (see `has_inline_hook`).
-        assert!(!has_inline_hook(
+        assert!(has_inline_hook(
             "hooks = [{ type = \"command\", command = \"agnt hook permission codex\" }]\n"
         ));
+        assert!(!has_inline_hook("command = \"agnt hook permission claude\"\n"));
     }
 
     #[cfg(unix)]
