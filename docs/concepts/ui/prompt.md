@@ -25,13 +25,13 @@ sources:
 
 # Task mode
 
-**The prompt is always live: there is no mode to enter before typing.**[^readme] Actions on the list use Ctrl chords, so typing never triggers one. Deleting the selected session is `Delete` on an empty prompt. Every dialog confirms with Enter and backs out with Esc.
+**The prompt is always live: there is no mode to enter before typing.**[^readme] Actions on the list use Ctrl chords, so typing never triggers one. Deleting the selected session is `Delete` on an empty prompt. Every dialog confirms with Enter and backs out with Esc, except a permission request, which allows with `y` so that a held Enter cannot run a command.
 
 | Input | Result |
 |---|---|
 | Text, then Enter | [Start](/operations/start.md) a session with that task |
 | `Shift+Enter` | Break the line; the task can span several lines[^app-rs] |
-| Enter on an empty prompt | [Attach or resume](/operations/attach-and-resume.md) the selected session |
+| Enter on an empty prompt | [Attach or resume](/operations/attach-and-resume.md) the selected session, or open its permission request when it [asks for one](/operations/approve.md) |
 | `Tab` | Switch the agent between Claude and Codex |
 | `←` `→`, `Home` / `End` (`Ctrl+A` / `Ctrl+E`) | Move the caret within the text; typing and deleting happen at the caret |
 | `Backspace` / `Delete` with text | Delete the character before / under the caret |

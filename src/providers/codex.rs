@@ -31,6 +31,34 @@ use crate::model::{
 };
 use crate::transcript::{self, Turn};
 
+/// Tools whose permission prompt only the session can answer, because
+/// approving needs more than allow or deny. None is known for Codex; see
+/// `claude::ASKED_IN_SESSION`.
+pub const ASKED_IN_SESSION: [&str; 0] = [];
+
+/// A command Codex sends as its argument vector, written as a shell would
+/// need it typed, so `["rm", "a b"]` does not read as removing two files.
+pub fn command_line(argv: &[serde_json::Value]) -> String {
+    argv.iter()
+        .map(|p| match p.as_str() {
+            Some(s) => shell_quote(s),
+            None => p.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn shell_quote(arg: &str) -> String {
+    let plain = !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./=:,+@%^".contains(c));
+    if plain {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', r"'\''"))
+    }
+}
 pub const BINARY: &str = "codex";
 
 /// Why the operations that need a live connection are unsupported.

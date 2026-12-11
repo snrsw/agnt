@@ -32,7 +32,7 @@ The prompt at the bottom is always live: type a task and press `Enter` to start 
 | --- | --- |
 | type, `Enter` | Start a session with the typed task |
 | `Shift+Enter` | New line in the task (`Alt+Enter` or `Ctrl+J` on terminals that can't report Shift+Enter) |
-| `Enter` on an empty prompt | Attach to the selected session |
+| `Enter` on an empty prompt | Attach to the selected session, or open its permission request (see below) |
 | `↑` `↓`, mouse wheel | Move |
 | Click | Select the session under the pointer |
 | `←` `→`, `Home` / `End` (`Ctrl+A` / `Ctrl+E`) | Move the caret in the prompt |
@@ -51,6 +51,40 @@ In every dialog, `Enter` confirms and `Esc` backs out.
 ### Coming back from a session
 
 `Enter` hands the terminal to the agent's own CLI until it exits. For a running Claude session that is `claude attach`, which runs inside Claude's agent view: **press `Ctrl+Z` to come back to agnt.** Leaving the session any other way (`←`, `/exit`) opens Claude's agent view instead; quit it to return. The session keeps running either way.
+
+### Answering permission prompts from the list
+
+With a hook installed, a session that asks for permission shows the request on its row (`Needs approval: Bash cargo test`). `Enter` opens it: `y` allows, `n` denies, `Enter` leaves it to the session (attaching to a Claude session; a Codex session asks again in its own terminal), `Esc` leaves it waiting. A request too long to show whole on your screen can only be allowed in the session. When agnt is not running or not answering, while you are attached to a session, and for sessions started in agnt's shell mode, the hook decides nothing and the tool shows its own dialog as usual.
+
+agnt does not edit other tools' settings; add the hook yourself. For Claude Code, in `~/.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "PermissionRequest": [
+      { "hooks": [{ "type": "command", "command": "agnt hook permission claude" }] }
+    ]
+  }
+}
+```
+
+For Codex, in `~/.codex/hooks.json`, then trust it once with `/hooks` in Codex:
+
+```json
+{
+  "hooks": {
+    "PermissionRequest": [
+      { "hooks": [{ "type": "command", "command": "agnt hook permission codex" }] }
+    ]
+  }
+}
+```
+
+agnt holds a request only while it has your terminal's focus, and gives it back to the session the moment you switch away, or after 30 s if you don't open it.
+
+**agnt needs your terminal to report focus.** In tmux, set `focus-events on`: without it agnt takes no requests and says so. A terminal that never reports focus counts as always focused, so while agnt is open a session in another terminal waits up to 30 s for the list before showing its own dialog.
+
+A request whose dialog you opened goes back after 90 s, and none is held longer than 120 s in all. If you set the hook's `timeout`, keep it above that (the default is 600 s), and don't set `onFailure` to block on this hook, since a failed or timed-out hook would then deny. Questions (`AskUserQuestion`) and plan approval (`ExitPlanMode`) always stay in the session. The hook finds agnt through its data directory, so set `AGNT_DATA_DIR` the same for both if you set it. Only the same user's agnt can answer: the socket is private and both ends check each other's user ID. The hook always exits 0 with no output, even on a hook line this agnt cannot read, so a typo or an older agnt never fails or denies a request.
 
 ### Shell mode
 
@@ -89,5 +123,6 @@ Files live in the OS data directory for `agnt`, or in `AGNT_DATA_DIR`.
 | `metadata.json` | Your titles, classifications, links, hidden markers |
 | `metadata.lock` | Lock held during updates |
 | `sessions-cache.json` | List snapshot; safe to delete |
+| `approvals.sock` | Where the list takes permission requests while it runs; removed on exit |
 
 agnt never copies conversation text. `hide` removes a row from the list without deleting anything. `delete` removes the session for good, through the provider's own CLI.

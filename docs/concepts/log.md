@@ -1,5 +1,8 @@
 # Update Log
 
+## 2026-12-11
+* **Creation**: [Approve from the list](/operations/approve.md): with `agnt hook permission <claude|codex>` added as the tools' `PermissionRequest` hook, a session's permission request shows on its row, and Enter opens it: `y` allows (only a request shown whole), `n` denies, Enter answers in the session. Without a running, focused, answering list, and for sessions in agnt's shell, the hook decides nothing. [Runtime state](/model/runtime-state.md) says a held request shows as `waiting_approval`, [Prompt](/ui/prompt.md) gives the new keys, [Views](/ui/views.md) the notification, and [Data ownership](/storage/data-ownership.md) names `approvals.sock`. The hook exits 0 with no output even on a hook line it cannot read, so it never fails where the tool can see it. A request nobody opens goes back to its session after 30 s, an open one after 90 s, and in tmux without `focus-events` the list takes none.
+
 ## 2026-12-10
 * **Update**: [Views](/ui/views.md) now say agnt rings the terminal bell and asks for a desktop notification (OSC 9) when a session starts waiting on you, only for a change seen in this run and not for hidden sessions or the one just attached to. `AGNT_NOTIFY=off` turns it off.
 * **Update**: Live rows now show their directory's branch and uncommitted work (`3 files +120 -8, 2 untracked`). [Session](/model/session.md) says how git is read: after each refresh of the list, at most every 15 s and less often for slow trees, in memory only, without touching the index or running the repository's programs, `?` when unknown. [Views](/ui/views.md) says where it shows (cards, and the footer in the repository view), and [Data ownership](/storage/data-ownership.md) that it is not stored.

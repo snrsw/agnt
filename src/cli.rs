@@ -77,10 +77,39 @@ pub enum Command {
     Link { id: String, url: String },
     /// Show supported features, versions, and data locations
     Doctor,
+    /// Hooks for Claude Code and Codex to run; see the README
+    Hook {
+        #[command(subcommand)]
+        hook: Hook,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Hook {
+    /// PermissionRequest hook: let the agnt list answer the prompt. Prints
+    /// nothing, so the tool asks as usual, when no list is running.
+    Permission { provider: Provider },
 }
 
 pub async fn run() -> anyhow::Result<ExitCode> {
-    let cli = Cli::parse();
+    // A hook must never fail where the tool can see it: whatever goes wrong
+    // means "no decision", and the tool asks the user itself. That holds for
+    // a hook line agnt does not understand too, such as a mistyped provider
+    // or one written for a newer agnt: a failing hook shows an error in the
+    // session, and denies the request where the hook is set to block on
+    // failure.
+    // Help counts too: anything on standard output goes to the tool.
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(_) if std::env::args().nth(1).as_deref() == Some("hook") => return Ok(ExitCode::SUCCESS),
+        Err(e) => e.exit(),
+    };
+    if let Some(Command::Hook {
+        hook: Hook::Permission { provider },
+    }) = cli.command
+    {
+        return Ok(crate::approval::run_hook(Paths::resolve(), provider).await);
+    }
     let paths = Paths::resolve().context("could not determine the data directory")?;
     match cli.command {
         None => {
@@ -170,6 +199,7 @@ async fn run_command(paths: Paths, cmd: Command) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Doctor => doctor(&paths).await,
+        Command::Hook { .. } => unreachable!("`run` answers hooks before resolving the data directory"),
     }
 }
 

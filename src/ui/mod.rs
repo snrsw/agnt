@@ -527,6 +527,8 @@ const W_BRANCH: usize = 22;
 const W_LINKS: usize = 20;
 const W_MARKER: usize = 2;
 const W_GLYPH: usize = 2;
+/// The most of a permission request a card's second line gives.
+const W_ASKS: usize = 40;
 
 /// A state's glyph. Paired with a word or a tally everywhere it appears —
 /// design.md §3 forbids conveying state by colour alone, and a glyph alone is
@@ -554,8 +556,11 @@ fn state_style(state: RuntimeState) -> Style {
 /// uncommitted work, which the compact rows there have no room for. One
 /// line, always present, so moving the cursor changes what it says and never
 /// where anything sits.
-fn detail_text(v: &SessionView, with_changes: bool) -> String {
-    let mut facts = short_path(&v.session.cwd);
+fn detail_text(v: &SessionView, with_changes: bool, asks: Option<&str>) -> String {
+    let mut facts = match asks {
+        Some(what) => format!("asks: {what}  ·  {}", short_path(&v.session.cwd)),
+        None => short_path(&v.session.cwd),
+    };
     let changes = v.changes_label();
     if with_changes && !changes.is_empty() {
         facts.push_str(&format!("  ·  {changes}"));
@@ -581,6 +586,7 @@ fn card_lines(
     now: DateTime<Utc>,
     selected: bool,
     suffix: &str,
+    asks: Option<&str>,
 ) -> Vec<Line<'static>> {
     let links = links_text(v);
     let links_w = if links.is_empty() { 0 } else { links.width() + 2 };
@@ -620,7 +626,7 @@ fn card_lines(
     // Always two lines. The selected row changes colour, never height: a row
     // that grew under the cursor pushed every row below it as the cursor
     // moved, and the list looked as though it was shuffling.
-    vec![Line::from(first), meta_line(v, width, now, selected)]
+    vec![Line::from(first), meta_line(v, width, now, selected, asks)]
 }
 
 /// A card's second line: agent, state in words, where, and how long ago,
@@ -631,13 +637,25 @@ fn card_lines(
 /// outlined boxes. The prompt can afford the shape because it is one line and
 /// the place the user acts. A list is for scanning, and plain text with a
 /// separator scans better than anything with edges on it.
-fn meta_line(v: &SessionView, width: usize, now: DateTime<Utc>, selected: bool) -> Line<'static> {
+/// `asks` is what the session's permission request would do, shown beside
+/// the state so the row says what needs approving without opening it.
+fn meta_line(
+    v: &SessionView,
+    width: usize,
+    now: DateTime<Utc>,
+    selected: bool,
+    asks: Option<&str>,
+) -> Line<'static> {
     let mut place = v.repo();
     if let Some(b) = v.branch_or_worktree() {
         place.push_str(&format!(" / {b}"));
     }
 
-    let mut meta = vec![v.session.provider().label().to_string(), v.state_label()];
+    let state = match asks {
+        Some(what) => format!("{}: {}", v.state_label(), text::truncate_to_width(what, W_ASKS)),
+        None => v.state_label(),
+    };
+    let mut meta = vec![v.session.provider().label().to_string(), state];
     meta.push(place);
     // Uncommitted work in the directory: what the agent has changed and not
     // yet committed. A clean tree says nothing. Before the age, which a
@@ -850,8 +868,9 @@ fn draw_table(frame: &mut Frame, area: Rect, app: &App) {
                 if v.is_hidden() {
                     style = style.add_modifier(Modifier::DIM);
                 }
+                let asks = app.approval_for(v.key()).map(|p| p.description.headline.clone());
                 let lines = if app.view.is_cards() {
-                    card_lines(v, total, now, selected, &suffix)
+                    card_lines(v, total, now, selected, &suffix, asks.as_deref())
                 } else {
                     vec![compact_line(v, total, now, &suffix)]
                 };
@@ -955,7 +974,14 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
     // present, rather than on the row itself.
     let detail = app
         .selected_view()
-        .map(|v| detail_text(&v, !app.view.is_cards()))
+        .map(|v| {
+            // The compact rows have no room for the request, so the footer
+            // says it there.
+            let asks = (!app.view.is_cards())
+                .then(|| app.approval_for(v.key()).map(|p| p.description.headline.clone()))
+                .flatten();
+            detail_text(&v, !app.view.is_cards(), asks.as_deref())
+        })
         .unwrap_or_default();
     lines.push(Line::from(text::truncate_to_width(&detail, width)));
 
@@ -982,6 +1008,14 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         InputMode::Shell => "shift-tab back to the list · the shell has every other key",
         InputMode::Task if !app.draft.buffer.trim().is_empty() => {
             "enter to start · shift-enter for a new line · tab for agent · esc to clear"
+        }
+        InputMode::Task
+            if app
+                .selected
+                .as_ref()
+                .is_some_and(|k| app.approval_for(k).is_some()) =>
+        {
+            "enter to answer its permission request · type to start a session · ? for shortcuts"
         }
         InputMode::Task => {
             "type to start a session · enter to attach · shift-tab for a shell · ? for shortcuts"
@@ -1011,6 +1045,100 @@ fn centered(area: Rect, width_pct: u16, height: u16) -> Rect {
     rect
 }
 
+/// Cut `line` into rows of at most `width` columns, at any character, so
+/// the count of rows is exact and nothing is wrapped out of sight.
+fn hard_wrap(line: &str, width: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthChar;
+    let width = width.max(2);
+    let mut out = vec![String::new()];
+    let mut used = 0;
+    for ch in line.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > width {
+            out.push(String::new());
+            used = 0;
+        }
+        out.last_mut().expect("never empty").push(ch);
+        used += w;
+    }
+    out
+}
+
+/// What a session asks permission for, and the keys that answer it. Every
+/// line is cut into rows here, so the rows counted are the rows drawn: the
+/// keys are always on screen, and the request is shown whole when it fits.
+/// When it does not, the dialog says so and offers no way to allow it, since
+/// the user cannot have read what they would allow. Returns the lines and
+/// whether the request is shown whole.
+fn approval_dialog(app: &App, id: u64, width: usize, height: u16) -> (Vec<String>, bool) {
+    let Some(p) = app.approval_by_id(id) else {
+        return (vec!["Esc: back".into()], false);
+    };
+    let key = &p.key;
+    let others = app.approvals_for(key).count();
+    let mut head = match app.view_of(key) {
+        Some(v) => vec![
+            text::truncate_to_width(&v.title().0, width),
+            format!("{} · {}", key.provider.label(), v.repo()),
+        ],
+        None => vec![crate::approval::reveal(&key.qualified())],
+    };
+    if others > 1 {
+        let last = head.last_mut().expect("never empty");
+        last.push_str(&format!(" · first of {others} requests"));
+    }
+    let d = &p.description;
+    head.push(String::new());
+    head.push(format!("It asks to use {}:", d.tool));
+
+    let elsewhere = if app.can_attach(key.provider) {
+        "Enter: answer in the session"
+    } else {
+        "Enter: answer where it runs"
+    };
+    let keys = format!("y: allow   n: deny   {elsewhere}   Esc: back");
+    let cut_keys = format!("n: deny   {elsewhere}   Esc: back");
+    let cut_note = "  It does not fit here, so it cannot be allowed from agnt.";
+    let wrap = |lines: &[&str]| -> Vec<String> { lines.iter().flat_map(|l| hard_wrap(l, width)).collect() };
+    let head = wrap(&head.iter().map(String::as_str).collect::<Vec<_>>());
+    // The borders, the head, and what follows the request.
+    let head_rows = head.len();
+    let room = |tail: &[String]| usize::from(height).saturating_sub(2 + head_rows + tail.len());
+
+    // Rows of the request, wrapped only as far as the screen could show.
+    let whole_tail = wrap(&["", &keys]);
+    let limit = room(&whole_tail) + 1;
+    let mut body = Vec::new();
+    let mut lines_in = 0;
+    for line in &d.body {
+        if body.len() >= limit {
+            break;
+        }
+        body.extend(hard_wrap(&format!("  {line}"), width));
+        lines_in += 1;
+    }
+    let mut lines = head;
+    if d.cut == 0 && lines_in == d.body.len() && body.len() <= room(&whole_tail) {
+        lines.extend(body);
+        lines.extend(whole_tail);
+        return (lines, true);
+    }
+    let more = format!("  … more lines than fit ({} in all)", d.body.len() + d.cut);
+    let tail = wrap(&[&more, cut_note, "", &cut_keys]);
+    body.truncate(room(&tail).max(1));
+    lines.extend(body);
+    lines.extend(tail);
+    (lines, false)
+}
+
+/// Whether the permission request `id` is shown whole on a screen of this
+/// size: worked out as drawing does, so only what was on screen can be
+/// allowed.
+pub fn approval_fits(app: &App, id: u64, screen: Rect) -> bool {
+    let width = centered(screen, 80, screen.height).width;
+    approval_dialog(app, id, usize::from(width.saturating_sub(2)), screen.height).1
+}
+
 fn draw_dialog(frame: &mut Frame, area: Rect, app: &App) {
     let width = centered(area, 80, area.height).width;
     let (title, body): (&str, Vec<String>) = match &app.mode {
@@ -1034,6 +1162,7 @@ fn draw_dialog(frame: &mut Frame, area: Rect, app: &App) {
                 "ctrl+o          show everything folded away: stopped, history, hidden".into(),
                 "ctrl+r          refresh".into(),
                 "delete          delete the selected session, when the prompt is empty (asks first)".into(),
+                "enter on a row  that asks for permission: y allows, n denies, enter answers in the session".into(),
                 "".into(),
                 "in a dialog     enter confirms, esc backs out".into(),
                 "ctrl+u / ctrl+w clear the prompt / delete a word".into(),
@@ -1076,6 +1205,10 @@ fn draw_dialog(frame: &mut Frame, area: Rect, app: &App) {
                 "The execution state is undecidable.  Enter: attach to a running conversation   r: resume a saved one   Esc: back"
                     .into(),
             ],
+        ),
+        Mode::Approval { id } => (
+            "Permission request",
+            approval_dialog(app, *id, usize::from(width.saturating_sub(2)), area.height).0,
         ),
         Mode::QuitConfirm => (
             "Leave the list",
@@ -1126,6 +1259,7 @@ mod tests {
 
     fn app_with(dir: &tempfile::TempDir, sessions: Vec<Session>) -> App {
         let mut app = App::load(&Paths::at(dir.path()));
+        app.let_attach(Provider::Claude);
         app.apply_discovery(
             Provider::Claude,
             Ok(Discovery {
@@ -1415,7 +1549,7 @@ mod tests {
             })
             .expect("a session row");
 
-        let line = meta_line(&v, 120, chrono::Utc::now(), false);
+        let line = meta_line(&v, 120, chrono::Utc::now(), false, None);
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(text.contains("Claude · Needs approval · api"), "{text:?}");
 
@@ -1934,6 +2068,80 @@ mod tests {
         app.view = crate::model::View::Repository;
         let out = render(&app, 120, 24);
         assert_eq!(out.matches(label).count(), 1, "{out}");
+    }
+
+    fn asking(app: &mut App, command: &str) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::mem::forget(rx);
+        let request = crate::approval::Request {
+            provider: Provider::Claude,
+            session_id: "a".into(),
+            tool_name: "Bash".into(),
+            tool_input: serde_json::json!({ "command": command }),
+        };
+        app.absorb(crate::app::AppEvent::Approval(crate::approval::Event::Asked(
+            crate::approval::Pending::new(1, request, tx, None),
+        )));
+    }
+
+    #[test]
+    fn a_permission_request_shows_on_its_row_and_in_its_dialog() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(
+            &dir,
+            vec![session("a", "Fix the auth handler", RuntimeState::Running)],
+        );
+        app.selected = Some(SessionKey::new(Provider::Claude, "a"));
+        asking(&mut app, "cargo test\u{202e}");
+        let out = render(&app, 120, 24);
+        assert!(has(&out, "Needs approval: Bash cargo test"), "{out}");
+        assert!(has(&out, "enter to answer its permission request"), "{out}");
+
+        app.mode = crate::app::Mode::Approval { id: 1 };
+        let out = render(&app, 120, 24);
+        assert!(has(&out, "It asks to use Bash:"), "{out}");
+        assert!(has(&out, "cargo test<U+202E>"), "{out}");
+        assert!(
+            has(
+                &out,
+                "y: allow   n: deny   Enter: answer in the session   Esc: back"
+            ),
+            "{out}"
+        );
+        assert!(approval_fits(&app, 1, Rect::new(0, 0, 120, 24)));
+    }
+
+    #[test]
+    fn a_wide_command_is_wrapped_and_still_shown_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session("a", "Fix it", RuntimeState::Running)]);
+        app.selected = Some(SessionKey::new(Provider::Claude, "a"));
+        asking(&mut app, &format!("echo {} && rm -rf ~/secret", "x".repeat(250)));
+        app.mode = crate::app::Mode::Approval { id: 1 };
+        let out = render(&app, 100, 24);
+        assert!(has(&out, "rm -rf ~/secret"), "{out}");
+        assert!(has(&out, "y: allow"), "{out}");
+        assert!(approval_fits(&app, 1, Rect::new(0, 0, 100, 24)));
+    }
+
+    #[test]
+    fn a_long_request_keeps_the_keys_on_a_short_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session("a", "Fix it", RuntimeState::Running)]);
+        app.selected = Some(SessionKey::new(Provider::Claude, "a"));
+        let script: Vec<String> = (0..40).map(|i| format!("echo {i}")).collect();
+        asking(&mut app, &script.join("\n"));
+        app.mode = crate::app::Mode::Approval { id: 1 };
+        let out = render(&app, 100, 16);
+        assert!(has(&out, "n: deny   Enter: answer in the session"), "{out}");
+        assert!(!has(&out, "y: allow"), "{out}");
+        assert!(has(&out, "more lines"), "{out}");
+        assert!(has(&out, "cannot be allowed from agnt"), "{out}");
+        assert!(!approval_fits(&app, 1, Rect::new(0, 0, 100, 16)));
+        // The same request fits a taller screen.
+        let out = render(&app, 100, 60);
+        assert!(has(&out, "echo 39"), "{out}");
+        assert!(approval_fits(&app, 1, Rect::new(0, 0, 100, 60)));
     }
 
     /// The selected session's details sit on one fixed footer line, below

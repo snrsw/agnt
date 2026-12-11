@@ -43,6 +43,11 @@ pub const BINARY: &str = "claude";
 pub const PREVIEW_REASON: &str =
     "`claude logs` returns the terminal screen, not conversation content; a transcript source is needed";
 
+/// Tools whose permission prompt is also a question: allowing one needs the
+/// user's reply (`updatedInput`) along with it, which a `PermissionRequest`
+/// hook answering from the agnt list cannot give. Their prompts stay in the
+/// session.
+pub const ASKED_IN_SESSION: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
 const LIST_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const DELETE_TIMEOUT: Duration = Duration::from_secs(30);
