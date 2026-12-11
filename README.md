@@ -62,7 +62,7 @@ To turn it on, run:
 agnt hook install
 ```
 
-It adds the hook to your user settings for Claude Code (`~/.claude/settings.json`) and Codex (`~/.codex/hooks.json`), whichever are on this machine (name one to pick it: `agnt hook install codex`). It changes nothing else in those files, keeps their layout, adds the hook only once however often you run it, and leaves a file it cannot read as it is. **Codex then asks you to trust the new hook once: open `/hooks` in Codex and trust it.** `agnt hook uninstall` takes the hook out again, and `agnt doctor` shows where it is installed. `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are followed.
+It adds the hook to your user settings for Claude Code (`~/.claude/settings.json`) and Codex (`~/.codex/hooks.json`), whichever are on this machine (name one to pick it: `agnt hook install codex`). It changes nothing else in those files (other settings and hooks, key order and indentation stay), adds the hook only once however often you run it, and leaves a file it cannot read as it is. If the hook it finds runs an agnt that has since gone (a cleaned build directory, say), running it again points the hook at the agnt you ran. **Codex then asks you to trust the new hook once: open `/hooks` in Codex and trust it.** `agnt hook uninstall` takes the hook out again, and `agnt doctor` shows where it is installed. `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are followed.
 
 If a settings file is a link into a store agnt cannot write (home-manager, for instance), `agnt hook install` says so and prints the lines to add there yourself:
 

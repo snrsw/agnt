@@ -104,30 +104,20 @@ pub async fn run() -> anyhow::Result<ExitCode> {
     // or one written for a newer agnt: a failing hook shows an error in the
     // session, and denies the request where the hook is set to block on
     // failure.
-    // Help counts too: anything on standard output goes to the tool. The
-    // tools write the request to a hook's standard input, so a person typing
-    // `agnt hook ...` at a terminal still sees the error or the help.
+    // Help counts too: anything on standard output goes to the tool. Only
+    // `install` and `uninstall` under `hook` are run by a person, so those
+    // fail and show help as usual.
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        Err(_) if std::env::args().nth(1).as_deref() == Some("hook") && !std::io::stdin().is_terminal() => {
-            return Ok(ExitCode::SUCCESS);
-        }
+        Err(_) if run_by_a_tool(std::env::args().skip(1)) => return Ok(ExitCode::SUCCESS),
         Err(e) => e.exit(),
     };
-    if let Some(Command::Hook {
-        hook: Hook::Permission { provider },
-    }) = cli.command
-    {
-        return Ok(crate::approval::run_hook(Paths::resolve(), provider).await);
-    }
-    match &cli.command {
-        Some(Command::Hook {
-            hook: Hook::Install { providers },
-        }) => return Ok(crate::hook_setup::install(providers)),
-        Some(Command::Hook {
-            hook: Hook::Uninstall { providers },
-        }) => return Ok(crate::hook_setup::uninstall(providers)),
-        _ => {}
+    if let Some(Command::Hook { hook }) = &cli.command {
+        return Ok(match hook {
+            Hook::Permission { provider } => crate::approval::run_hook(Paths::resolve(), *provider).await,
+            Hook::Install { providers } => crate::hook_setup::install(providers),
+            Hook::Uninstall { providers } => crate::hook_setup::uninstall(providers),
+        });
     }
     let paths = Paths::resolve().context("could not determine the data directory")?;
     match cli.command {
@@ -218,8 +208,18 @@ async fn run_command(paths: Paths, cmd: Command) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Doctor => doctor(&paths).await,
-        Command::Hook { .. } => unreachable!("`run` answers hooks before resolving the data directory"),
+        Command::Hook { .. } => unreachable!("`run` answers `agnt hook` before resolving the data directory"),
     }
+}
+
+/// Whether a command line is one a tool runs as a hook: `agnt hook` and
+/// anything after it but the subcommands a person runs.
+fn run_by_a_tool(mut args: impl Iterator<Item = String>) -> bool {
+    args.next().as_deref() == Some("hook")
+        && !matches!(
+            args.next().as_deref(),
+            Some("install" | "uninstall" | "help" | "-h" | "--help")
+        )
 }
 
 /// Resolve user text to one key. A fully qualified key is accepted even when
@@ -524,7 +524,34 @@ async fn doctor(paths: &Paths) -> anyhow::Result<ExitCode> {
 
 #[cfg(test)]
 mod tests {
-    use super::confirms_delete;
+    use super::{confirms_delete, run_by_a_tool};
+
+    #[test]
+    fn only_the_hook_itself_fails_silently() {
+        let args = |s: &str| {
+            s.split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
+        for tool in [
+            "hook permission gemini",
+            "hook stop",
+            "hook",
+            "hook permission claude --help",
+        ] {
+            assert!(run_by_a_tool(args(tool)), "{tool}");
+        }
+        for person in [
+            "hook install claud",
+            "hook uninstall --x",
+            "hook --help",
+            "hook help",
+            "lsit",
+        ] {
+            assert!(!run_by_a_tool(args(person)), "{person}");
+        }
+    }
 
     #[test]
     fn only_an_explicit_yes_confirms_a_delete() {

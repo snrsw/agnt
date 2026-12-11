@@ -49,3 +49,65 @@ fn other_mistyped_commands_still_fail() {
     let out = hook(&["lsit"]);
     assert!(!out.status.success());
 }
+
+/// `agnt hook <args>` as a person runs it, with the tools' settings in
+/// `home` and an `agnt` on PATH that is this build.
+#[cfg(unix)]
+fn setup(home: &std::path::Path, args: &[&str]) -> std::process::Output {
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let agnt = bin.join("agnt");
+    if !agnt.exists() {
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_agnt"), &agnt).unwrap();
+    }
+    Command::new(env!("CARGO_BIN_EXE_agnt"))
+        .args(args)
+        .env("HOME", home)
+        .env("CLAUDE_CONFIG_DIR", home.join("claude"))
+        .env("CODEX_HOME", home.join("codex"))
+        .env("AGNT_DATA_DIR", home.join("data"))
+        .env("PATH", &bin)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[test]
+#[cfg(unix)]
+fn install_adds_the_hook_once_and_uninstall_takes_it_out() {
+    let home = tempfile::tempdir().unwrap();
+    let settings = home.path().join("claude/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let theirs = "{\n  \"model\": \"opus\",\n  \"hooks\": {\n    \"PreToolUse\": []\n  }\n}\n";
+    std::fs::write(&settings, theirs).unwrap();
+
+    let out = setup(home.path(), &["hook", "install"]);
+    assert!(out.status.success(), "{out:?}");
+    let once = std::fs::read_to_string(&settings).unwrap();
+    assert!(
+        once.contains("\"command\": \"agnt hook permission claude\""),
+        "{once}"
+    );
+    assert!(
+        once.starts_with("{\n  \"model\": \"opus\",\n  \"hooks\": {\n    \"PreToolUse\": [],"),
+        "{once}"
+    );
+    // No Codex here: it is skipped and said so, not created.
+    assert!(!home.path().join("codex").exists());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Codex: not found here"));
+
+    assert!(setup(home.path(), &["hook", "install"]).status.success());
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), once);
+
+    assert!(setup(home.path(), &["hook", "uninstall"]).status.success());
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), theirs);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_mistyped_install_fails_out_loud_even_without_a_terminal() {
+    let home = tempfile::tempdir().unwrap();
+    let out = setup(home.path(), &["hook", "install", "claud"]);
+    assert!(!out.status.success());
+    assert!(!out.stderr.is_empty());
+}

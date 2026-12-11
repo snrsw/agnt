@@ -1163,6 +1163,7 @@ fn draw_dialog(frame: &mut Frame, area: Rect, app: &App) {
                 "ctrl+r          refresh".into(),
                 "delete          delete the selected session, when the prompt is empty (asks first)".into(),
                 "enter on a row  that asks for permission: y allows, n denies, enter answers in the session".into(),
+                "                (run `agnt hook install` once to have sessions ask here)".into(),
                 "".into(),
                 "in a dialog     enter confirms, esc backs out".into(),
                 "ctrl+u / ctrl+w clear the prompt / delete a word".into(),
