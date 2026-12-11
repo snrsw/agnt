@@ -49,6 +49,9 @@ fn other_mistyped_commands_still_fail() {
         let out = hook(args);
         assert!(!out.status.success(), "{args:?}");
     }
+    // Run by a tool, a hook line agnt does not know fails without the exit
+    // code (2) that would deny the request.
+    assert_eq!(hook(&["hook", "permision", "claude"]).status.code(), Some(1));
 }
 
 /// `agnt hook <args>` as a person runs it, with the tools' settings in

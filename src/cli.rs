@@ -98,20 +98,24 @@ pub enum Hook {
 }
 
 pub async fn run() -> anyhow::Result<ExitCode> {
-    // A hook must never fail where the tool can see it: whatever goes wrong
-    // means "no decision", and the tool asks the user itself. That holds for
-    // a hook line agnt does not understand too, such as a mistyped provider
-    // or one written for a newer agnt: a failing hook shows an error in the
-    // session, and denies the request where the hook is set to block on
-    // failure.
-    // Help counts too: anything on standard output goes to the tool. A
-    // person's mistake still fails out loud; see `run_by_a_tool`.
+    // The permission hook must never fail where the tool can see it:
+    // whatever goes wrong means "no decision", and the tool asks the user
+    // itself. That holds for a `hook permission` line agnt does not
+    // understand too, such as a mistyped provider: a failing hook shows an
+    // error in the session, and denies the request where the hook is set to
+    // block on failure. Help counts too: anything on standard output goes to
+    // the tool. Any other mistake fails out loud; see `run_by_a_tool`.
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        Err(_) if run_by_a_tool(std::env::args().skip(1), std::io::stdin().is_terminal()) => {
-            return Ok(ExitCode::SUCCESS);
-        }
-        Err(e) => e.exit(),
+        Err(e) => match run_by_a_tool(std::env::args().skip(1), std::io::stdin().is_terminal()) {
+            Some(Ran::Hook) => return Ok(ExitCode::SUCCESS),
+            // Exit 2, clap's code, would deny the request in Claude Code.
+            Some(Ran::OtherHook) if e.use_stderr() => {
+                eprint!("{e}");
+                return Ok(ExitCode::FAILURE);
+            }
+            _ => e.exit(),
+        },
     };
     if let Some(Command::Hook { hook }) = &cli.command {
         return Ok(match hook {
@@ -213,12 +217,27 @@ async fn run_command(paths: Paths, cmd: Command) -> anyhow::Result<ExitCode> {
     }
 }
 
-/// Whether a command line that did not parse is one a tool ran as a hook:
-/// `agnt hook permission` and anything after it, but nothing typed at a
-/// terminal and no other subcommand, so a script's typo still fails. A tool always writes the request
-/// to the hook's standard input, so that is never a terminal there.
-fn run_by_a_tool(mut args: impl Iterator<Item = String>, at_terminal: bool) -> bool {
-    !at_terminal && args.next().as_deref() == Some("hook") && args.next().as_deref() == Some("permission")
+/// Who ran a command line that did not parse.
+#[derive(Debug, PartialEq, Eq)]
+enum Ran {
+    /// A tool, as the permission hook: whatever is wrong, it stays silent.
+    Hook,
+    /// A tool or a script, as another `agnt hook` line: it fails, but not
+    /// with the exit code that denies a request.
+    OtherHook,
+}
+
+/// Whether a command line that did not parse was run as a hook: `agnt hook`
+/// with standard input not a terminal, as a tool always runs it. A line
+/// typed at a terminal is a person's, and fails as any other mistake does.
+fn run_by_a_tool(mut args: impl Iterator<Item = String>, at_terminal: bool) -> Option<Ran> {
+    if at_terminal || args.next().as_deref() != Some("hook") {
+        return None;
+    }
+    Some(match args.next().as_deref() {
+        Some("permission") => Ran::Hook,
+        _ => Ran::OtherHook,
+    })
 }
 
 /// Resolve user text to one key. A fully qualified key is accepted even when
@@ -523,7 +542,7 @@ async fn doctor(paths: &Paths) -> anyhow::Result<ExitCode> {
 
 #[cfg(test)]
 mod tests {
-    use super::{confirms_delete, run_by_a_tool};
+    use super::{Ran, confirms_delete, run_by_a_tool};
 
     #[test]
     fn only_the_hook_itself_fails_silently() {
@@ -534,22 +553,18 @@ mod tests {
                 .into_iter()
         };
         for tool in ["hook permission gemini", "hook permission claude --help"] {
-            assert!(run_by_a_tool(args(tool), false), "{tool}");
+            assert_eq!(run_by_a_tool(args(tool), false), Some(Ran::Hook), "{tool}");
             // The same typed at a terminal is a person's mistake.
-            assert!(!run_by_a_tool(args(tool), true), "{tool}");
+            assert_eq!(run_by_a_tool(args(tool), true), None, "{tool}");
         }
-        for person in [
-            "hook instal",
-            "hook stop",
-            "hook",
-            "hook install claud",
-            "hook uninstall --x",
-            "hook --help",
-            "hook help",
-            "lsit",
-        ] {
-            assert!(!run_by_a_tool(args(person), false), "{person}");
+        for script in ["hook instal", "hook stop", "hook", "hook install claud"] {
+            assert_eq!(
+                run_by_a_tool(args(script), false),
+                Some(Ran::OtherHook),
+                "{script}"
+            );
         }
+        assert_eq!(run_by_a_tool(args("lsit"), false), None);
     }
 
     #[test]
