@@ -104,12 +104,13 @@ pub async fn run() -> anyhow::Result<ExitCode> {
     // or one written for a newer agnt: a failing hook shows an error in the
     // session, and denies the request where the hook is set to block on
     // failure.
-    // Help counts too: anything on standard output goes to the tool. Only
-    // `install` and `uninstall` under `hook` are run by a person, so those
-    // fail and show help as usual.
+    // Help counts too: anything on standard output goes to the tool. A
+    // person's mistake still fails out loud; see `run_by_a_tool`.
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        Err(_) if run_by_a_tool(std::env::args().skip(1)) => return Ok(ExitCode::SUCCESS),
+        Err(_) if run_by_a_tool(std::env::args().skip(1), std::io::stdin().is_terminal()) => {
+            return Ok(ExitCode::SUCCESS);
+        }
         Err(e) => e.exit(),
     };
     if let Some(Command::Hook { hook }) = &cli.command {
@@ -212,10 +213,13 @@ async fn run_command(paths: Paths, cmd: Command) -> anyhow::Result<ExitCode> {
     }
 }
 
-/// Whether a command line is one a tool runs as a hook: `agnt hook` and
-/// anything after it but the subcommands a person runs.
-fn run_by_a_tool(mut args: impl Iterator<Item = String>) -> bool {
-    args.next().as_deref() == Some("hook")
+/// Whether a command line that did not parse is one a tool ran as a hook:
+/// `agnt hook` and anything after it, but neither the subcommands a person
+/// runs nor anything typed at a terminal. A tool always writes the request
+/// to the hook's standard input, so that is never a terminal there.
+fn run_by_a_tool(mut args: impl Iterator<Item = String>, at_terminal: bool) -> bool {
+    !at_terminal
+        && args.next().as_deref() == Some("hook")
         && !matches!(
             args.next().as_deref(),
             Some("install" | "uninstall" | "help" | "-h" | "--help")
@@ -540,7 +544,9 @@ mod tests {
             "hook",
             "hook permission claude --help",
         ] {
-            assert!(run_by_a_tool(args(tool)), "{tool}");
+            assert!(run_by_a_tool(args(tool), false), "{tool}");
+            // The same typed at a terminal is a person's mistake.
+            assert!(!run_by_a_tool(args(tool), true), "{tool}");
         }
         for person in [
             "hook install claud",
@@ -549,7 +555,7 @@ mod tests {
             "hook help",
             "lsit",
         ] {
-            assert!(!run_by_a_tool(args(person)), "{person}");
+            assert!(!run_by_a_tool(args(person), false), "{person}");
         }
     }
 

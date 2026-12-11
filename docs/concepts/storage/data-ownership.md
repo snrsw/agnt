@@ -15,6 +15,9 @@ sources:
   - id: cache-rs
     resource: https://github.com/snrsw/agnt/blob/main/src/storage/cache.rs
     title: src/storage/cache.rs
+  - id: hook-setup-rs
+    resource: https://github.com/snrsw/agnt/blob/main/src/hook_setup.rs
+    title: src/hook_setup.rs
 ---
 
 # Who owns what
@@ -29,7 +32,7 @@ sources:
 | Settings and CLI paths | The user | `config.toml` (optional) |
 | The tools' hook settings | Each tool, edited by the user | The tool's own user settings; agnt adds or removes only its hook entry, and only on `agnt hook install` / `uninstall` ([Approve from the list](/operations/approve.md)) |
 
-**agnt never copies conversation text into its own files.**[^adr-0001] Files live in the OS data directory for `agnt`, or in `AGNT_DATA_DIR`.[^readme] **The only files outside it that agnt writes are the tools' hook settings, and only when the user asks it to.**
+**agnt never copies conversation text into its own files.**[^adr-0001] Files live in the OS data directory for `agnt`, or in `AGNT_DATA_DIR`.[^readme] **The only files outside it that agnt writes are the tools' hook settings, and only when the user asks it to.**[^hook-setup-rs]
 
 # metadata.json
 
@@ -46,3 +49,4 @@ The data is small, and few processes write it. The ADR names when to revisit: fu
 [^readme]: README
 [^adr-0001]: ADR-0001, D2
 [^cache-rs]: src/storage/cache.rs
+[^hook-setup-rs]: src/hook_setup.rs

@@ -23,7 +23,7 @@ ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 tui-term = "0.3"
 vt100 = "0.16"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1.0.129", features = ["preserve_order"] }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sync", "time", "net", "io-util"] }
