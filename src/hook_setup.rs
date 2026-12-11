@@ -52,8 +52,11 @@ fn hook_command(provider: Provider) -> Result<String, String> {
             // agnt knows its hook by the name `agnt`; under another name it
             // would add the hook again on every run and never take it out.
             if exe.file_name().and_then(|n| n.to_str()) != Some("agnt") {
+                let on = on_path
+                    .as_ref()
+                    .map_or("none".to_string(), |p| p.display().to_string());
                 return Err(format!(
-                    "this agnt is {}, not named `agnt`, so the hook could not be found again to update or take out. Put it on your PATH as `agnt`, or name the file `agnt`, and run this again",
+                    "this agnt is {}, which is not named `agnt` and is not the `agnt` on your PATH ({on}), so agnt could not find its hook again later. Run the `agnt` on your PATH, or name this file `agnt`",
                     exe.display()
                 ));
             }
@@ -145,13 +148,18 @@ fn names_agnt(word: &str) -> bool {
 }
 
 /// Whether a hook line runs agnt's permission hook for `provider`, by
-/// whatever path to agnt it names, alone or among other commands (such as
-/// `env X=1` before it or a redirection after).
+/// whatever path to agnt it names, first on the line or after `env`
+/// settings (`env X=1`, `X=1`), with anything after it (a redirection).
 fn is_agnt_hook(command: &str, provider: Provider) -> bool {
     let words = shell_words(command);
-    words
-        .windows(4)
-        .any(|w| names_agnt(&w[0]) && w[1..] == ["hook", "permission", provider.as_str()])
+    let start = words
+        .iter()
+        .take_while(|w| *w == "env" || w.contains('='))
+        .count();
+    words.get(start).is_some_and(|w| names_agnt(w))
+        && words
+            .get(start + 1..start + 4)
+            .is_some_and(|w| w == ["hook", "permission", provider.as_str()])
 }
 
 /// The agnt a hook line names when the line is agnt's hook and nothing
@@ -298,6 +306,11 @@ struct SettingsFile {
 
 impl SettingsFile {
     fn load(path: &Path) -> Result<Self, String> {
+        // A device or a pipe (a settings file linked to /dev/null, say) is
+        // not a file to read or replace.
+        if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+            return Err(format!("{} is not a regular file; left as it is", path.display()));
+        }
         let text = match std::fs::read_to_string(path) {
             Ok(t) => Some(t),
             Err(e) if e.kind() == ErrorKind::NotFound => None,
@@ -323,12 +336,6 @@ impl SettingsFile {
     /// Write the value back where the file really is (through a link), with
     /// the file's own indentation, final newline and permissions.
     fn save(&self) -> Result<(), String> {
-        if someone_elses(&self.path) {
-            return Err(format!(
-                "{} belongs to another user; run this as that user, not with sudo, so the file stays theirs",
-                self.path.display()
-            ));
-        }
         let link = std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_symlink());
         let real = match self.path.canonicalize() {
             Ok(real) => real,
@@ -504,8 +511,12 @@ fn each_tool(
     for provider in providers {
         let name = tool_name(provider);
         let result = match settings_file(provider) {
-            Some(path) => act(provider, name, &path),
             None => Err("no home directory to find its settings in".to_string()),
+            Some(path) if someone_elses(&path) => Err(format!(
+                "{} belongs to another user; run this as that user, not with sudo, so the file stays theirs",
+                path.display()
+            )),
+            Some(path) => act(provider, name, &path),
         };
         if let Err(e) = result {
             failed = true;
@@ -556,7 +567,7 @@ pub fn install(named: &[Provider]) -> ExitCode {
         };
         file.save().map_err(|e| {
             format!(
-                "{e}\n  Add this to it yourself, or to the file it is made from if a tool manages it:\n  {}",
+                "{e}\n  The lines to add:\n  {}",
                 snippet(&command).replace('\n', "\n  ")
             )
         })?;
@@ -585,38 +596,33 @@ pub fn install(named: &[Provider]) -> ExitCode {
 }
 
 /// `agnt hook uninstall`: take agnt's hook out of each tool's user settings.
+/// It fails where the hook still runs, from a line agnt leaves to the user.
 pub fn uninstall(named: &[Provider]) -> ExitCode {
-    let providers: Vec<Provider> = if named.is_empty() {
-        // Every tool, but one with no settings file is passed over quietly.
-        Provider::ALL
-            .into_iter()
-            .filter(|&p| settings_file(p).is_some_and(|f| f.exists()) || inline_in_codex_config(p).is_some())
-            .collect()
-    } else {
-        chosen(named).0
-    };
+    let providers = chosen(named).0;
     if providers.is_empty() {
-        println!("No Claude Code or Codex settings here, so nothing to take out.");
+        println!("Neither Claude Code nor Codex was found, so there is nothing to take out.");
     }
     each_tool(providers, |provider, name, path| {
-        if let Some(config) = inline_in_codex_config(provider) {
-            println!(
-                "{name}: {} runs the hook too; agnt does not edit that file, so take it out there",
-                config.display()
-            );
-        }
         let mut file = SettingsFile::load(path)?;
         if remove(&mut file.value, provider) == 0 {
-            println!("{name}: nothing to take out of {}", path.display());
+            println!("{name}: no agnt hook line to take out of {}", path.display());
         } else {
             file.save()?;
             println!("{name}: took the agnt hook out of {}", path.display());
         }
-        // Lines that run agnt among other commands are the user's.
-        for line in agnt_hooks(&file.value, provider) {
-            println!("  Left `{line}` as it is, since it is more than agnt's hook line; edit it yourself.");
+        let mut left: Vec<String> = agnt_hooks(&file.value, provider)
+            .into_iter()
+            .map(|line| format!("`{line}` in {}", path.display()))
+            .collect();
+        left.extend(inline_in_codex_config(provider).map(|c| format!("a `command` in {}", c.display())));
+        if left.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        // Lines with more on them, and config.toml, are the user's to edit.
+        Err(format!(
+            "the hook still runs from {}; take it out there",
+            left.join(" and ")
+        ))
     })
 }
 
@@ -666,6 +672,8 @@ mod tests {
             "other hook permission claude",
             "notagnt hook permission claude",
             "echo agnt hook",
+            "echo agnt hook permission claude",
+            "my-logger && agnt hook permission claude",
         ] {
             assert!(!is_agnt_hook(no, Provider::Claude), "{no:?}");
         }
@@ -760,7 +768,7 @@ mod tests {
         assert_eq!(remove(&mut theirs, Provider::Codex), 0);
         assert_eq!(theirs, json!({"hooks": {EVENT: [{"hooks": []}]}}));
         // A line that runs more than agnt is the user's own.
-        let line = "my-logger --tag x && agnt hook permission codex";
+        let line = "agnt hook permission codex 2>>/tmp/agnt.log";
         let mut theirs = json!({"hooks": {EVENT: [{"hooks": [{"type": "command", "command": line}]}]}});
         let before = theirs.clone();
         assert_eq!(remove(&mut theirs, Provider::Codex), 0);
@@ -867,11 +875,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         std::fs::write(&path, "{}").unwrap();
+        assert!(!someone_elses(&path));
         std::os::unix::fs::chown(&path, Some(65534), Some(65534)).unwrap();
-        let mut file = SettingsFile::load(&path).unwrap();
-        put(&mut file.value, Provider::Claude, CMD).unwrap();
-        assert!(file.save().is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+        assert!(someone_elses(&path));
+        // A file not made yet goes by the directory it would be made in.
+        std::os::unix::fs::chown(dir.path(), Some(65534), Some(65534)).unwrap();
+        assert!(someone_elses(&dir.path().join("new/hooks.json")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_device_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("settings.json");
+        std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+        assert!(SettingsFile::load(&link).is_err());
     }
 
     #[cfg(unix)]
