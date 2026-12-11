@@ -39,35 +39,32 @@ fn settings_file(provider: Provider) -> Option<PathBuf> {
 }
 
 /// The hook line as the tool will run it. Plain `agnt` keeps working
-/// across upgrades and through a wrapper script, so it is used when `agnt`
-/// on `PATH` is what runs; the full path is used for an agnt run from
-/// elsewhere, and when plain `agnt` could find another file first: through
-/// a relative `PATH` entry (in the project the tool runs in) or one others
-/// can write. Either way the
-/// binary is refused where someone else could swap it, since the tool runs
-/// it on every permission prompt.
+/// across upgrades and through a wrapper script, so it is used when the
+/// `agnt` on `PATH` is the one running and nothing ahead of it on `PATH`
+/// could stand in for it; otherwise the line names the binary's full path.
+/// Either way the binary is refused where someone else could swap it,
+/// since the tool runs it on every permission prompt.
 fn hook_command(provider: Provider) -> Result<String, String> {
-    let this = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
     let found = find_in_absolute_path("agnt");
     let on_path = found.as_ref().and_then(|p| p.canonicalize().ok());
-    let dir = found.as_deref().and_then(Path::parent);
-    let shadowed = std::env::var_os("PATH").is_some_and(|p| {
-        std::env::split_paths(&p)
-            .take_while(|d| Some(d.as_path()) != dir)
-            .any(|d| {
-                let there = d.ancestors().find(|a| a.exists());
-                !d.is_absolute() || there.is_none_or(|a| unsafe_place(a).is_some())
-            })
-    });
+    let this = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
     let (binary, full_path) = match (this, found) {
         (Some(exe), _) if exe.file_name() == Some("agnt".as_ref()) && on_path.as_ref() != Some(&exe) => (exe, true),
-        (_, Some(found)) => (found, shadowed),
+        (_, Some(found)) => {
+            let full_path = shadowed(&found);
+            (found, full_path)
+        }
         (_, None) => return Err("there is no `agnt` on your PATH for the hook to run.\n  Put agnt on your PATH and run this again".to_string()),
     };
     // From where PATH finds it, so every link on the way is judged too.
     if let Some((place, why)) = unsafe_place(&binary) {
+        let hint = if why == CHANGEABLE {
+            " (`chmod go-w` makes a directory of yours one)"
+        } else {
+            ""
+        };
         return Err(format!(
-            "the hook would run {} on every permission prompt, and {} is {why}.\n  Put agnt in a directory only you can change, such as ~/.local/bin (`chmod go-w` makes a directory of yours one), and run this again",
+            "the hook would run {} on every permission prompt, and {} is {why}.\n  Put agnt in a directory only you can change{hint}, such as ~/.local/bin, and run this again",
             binary.display(),
             place.display()
         ));
@@ -81,6 +78,23 @@ fn hook_command(provider: Provider) -> Result<String, String> {
     };
     Ok(format!("{program} hook permission {}", provider.as_str()))
 }
+
+/// Whether plain `agnt` could find another file before `found`: through a
+/// `PATH` entry ahead of it that is relative (the project the tool runs in)
+/// or that others could fill.
+fn shadowed(found: &Path) -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path)
+        .take_while(|d| Some(d.as_path()) != found.parent())
+        .any(|d| {
+            let there = d.ancestors().find(|a| a.symlink_metadata().is_ok());
+            !d.is_absolute() || there.is_none_or(|a| unsafe_place(a).is_some())
+        })
+}
+
+const CHANGEABLE: &str = "changeable by other users or your group";
 
 /// Where someone else could swap the binary at `path`, and why: a file,
 /// link or directory on the way to it that another user owns or that
@@ -107,7 +121,7 @@ fn unsafe_place(path: &Path) -> Option<(PathBuf, &'static str)> {
         };
         let store = meta.is_dir() && mode & 0o1000 != 0 && mode & 0o002 == 0 && meta.uid() == 0;
         if mode & 0o022 != 0 && !store {
-            return Err((path.into(), "changeable by other users or your group"));
+            return Err((path.into(), CHANGEABLE));
         }
         Ok(meta)
     }
@@ -318,8 +332,7 @@ impl SettingsFile {
 
     /// Write the value back where the file really is (through a link), with
     /// the file's own indentation, final newline and permissions.
-    /// `fix` is what to do in a tool such as home-manager that makes the file.
-    fn save(&self, fix: &str) -> Result<(), String> {
+    fn save(&self) -> Result<(), String> {
         let link = std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_symlink());
         let real = match self.path.canonicalize() {
             Ok(real) => real,
@@ -343,19 +356,16 @@ impl SettingsFile {
         let permissions = std::fs::metadata(&real).ok().map(|m| m.permissions());
         // A link into a store a tool such as home-manager writes is the
         // usual reason a settings file cannot be written.
-        let fail = |why: String| {
-            if !link {
-                format!("{} {why}", self.path.display())
-            } else {
-                format!(
-                    "{} links to {}, which {why}. If a tool such as home-manager makes it, {fix} there",
-                    self.path.display(),
-                    real.display()
-                )
-            }
+        let fail = |why: &str| match link {
+            false => format!("{} {why}", self.path.display()),
+            true => format!(
+                "{} links to {}, which {why}. If a tool such as home-manager makes it, make the change there",
+                self.path.display(),
+                real.display()
+            ),
         };
         if permissions.as_ref().is_some_and(|p| p.readonly()) {
-            return Err(fail("is read-only; left as it is".to_string()));
+            return Err(fail("is read-only; left as it is"));
         }
         crate::storage::atomic::write_atomic_with(&real, &bytes, permissions).map_err(|e| {
             // The reason alone: the path in the error may be a temporary
@@ -364,7 +374,7 @@ impl SettingsFile {
                 crate::storage::StorageError::Io { source, .. } => source.to_string(),
                 e => e.to_string(),
             };
-            fail(format!("could not be written: {e}"))
+            fail(&format!("could not be written: {e}"))
         })
     }
 }
@@ -401,18 +411,20 @@ pub fn describe_state(provider: Provider) -> String {
         Provider::Codex => "; Codex runs it once you trust it in /hooks",
         Provider::Claude => "",
     };
-    if let Some(gone) = found.iter().find(|c| is_gone_hook(c, provider)) {
-        return format!("✗ {}", gone_hook(gone, &path, provider));
-    }
-    match found.first() {
-        Some(cmd) => format!("installed in {} (`{cmd}`){note}", path.display()),
-        None => format!("not installed (`agnt hook install {p}` adds it)"),
+    match working(&found, &path, provider) {
+        Err(e) => format!("✗ {e}"),
+        Ok(Some(cmd)) => format!("installed in {} (`{cmd}`){note}", path.display()),
+        Ok(None) => format!("not installed (`agnt hook install {p}` adds it)"),
     }
 }
 
-/// What to say about a hook line whose agnt is no longer there. Uninstall
-/// takes out only a line agnt wrote; one with more on it is the user's.
-fn gone_hook(command: &str, path: &Path, provider: Provider) -> String {
+/// The first of agnt's hook lines found in `path`, or why it does not run:
+/// a line naming an agnt that is no longer there. Uninstall takes out only a
+/// line agnt wrote; one with more on it is the user's to change.
+fn working<'a>(found: &'a [String], path: &Path, provider: Provider) -> Result<Option<&'a String>, String> {
+    let Some(command) = found.iter().find(|c| is_gone_hook(c, provider)) else {
+        return Ok(found.first());
+    };
     let p = provider.as_str();
     let fix = match agnt_line(command, provider) {
         Some((_, true)) => {
@@ -420,10 +432,10 @@ fn gone_hook(command: &str, path: &Path, provider: Provider) -> String {
         }
         _ => "change it there".to_string(),
     };
-    format!(
+    Err(format!(
         "`{command}` in {} names an agnt that is no longer there; {fix}",
         path.display()
-    )
+    ))
 }
 
 /// Codex also takes hooks written in its `config.toml`. agnt does not edit
@@ -446,8 +458,8 @@ fn has_inline_hook(toml: &str) -> bool {
 
 /// Whether root is about to write among another user's settings: the file
 /// or the directory it is or would be in (the first two places that exist,
-/// going up) is theirs. The file would end up
-/// root's, and the tool could no longer write its own settings.
+/// going up) is theirs. The file would end up root's, and the tool could no
+/// longer write its own settings.
 #[cfg(unix)]
 fn someone_elses(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -540,15 +552,14 @@ pub fn install(named: &[Provider]) -> ExitCode {
             .map_err(|why| format!("{} was not changed: {why}", path.display()))?;
         let command = match change {
             Change::Present(found) => {
-                if let Some(gone) = found.iter().find(|c| is_gone_hook(c, provider)) {
-                    return Err(gone_hook(gone, path, provider));
+                if let Some(line) = working(&found, path, provider)? {
+                    println!("{name}: already in {} (`{line}`)", path.display());
                 }
-                println!("{name}: already in {} (`{}`)", path.display(), found[0]);
                 return Ok(());
             }
             Change::Added(command) => command,
         };
-        file.save("add the hook").map_err(|e| {
+        file.save().map_err(|e| {
             format!(
                 "{e}\n  The lines to add:\n  {}",
                 snippet(&command).replace('\n', "\n  ")
@@ -557,7 +568,7 @@ pub fn install(named: &[Provider]) -> ExitCode {
         changed = true;
         println!("{name}: added `{command}` to {}", path.display());
         if !command.starts_with("agnt ") {
-            println!("  It names agnt by its full path, since plain `agnt` could find another one first.");
+            println!("  It names agnt by its full path, since plain `agnt` might not run this one.");
         }
         if file.value.get("disableAllHooks") == Some(&Value::Bool(true)) {
             println!(
@@ -587,10 +598,9 @@ pub fn uninstall(named: &[Provider]) -> ExitCode {
     }
     each_tool(providers, |provider, name, path| {
         let mut file = SettingsFile::load(path)?;
-        if remove(&mut file.value, provider) == 0 {
-            println!("{name}: no agnt hook in {}, nothing to take out", path.display());
-        } else {
-            file.save("take the hook out")?;
+        let removed = remove(&mut file.value, provider);
+        if removed > 0 {
+            file.save()?;
             println!("{name}: took the agnt hook out of {}", path.display());
         }
         let mut left: Vec<String> = agnt_hooks(&file.value, provider)
@@ -599,6 +609,9 @@ pub fn uninstall(named: &[Provider]) -> ExitCode {
             .collect();
         left.extend(inline_in_codex_config(provider).map(|c| format!("a `command` in {}", c.display())));
         if left.is_empty() {
+            if removed == 0 {
+                println!("{name}: no agnt hook in {}, nothing to take out", path.display());
+            }
             return Ok(());
         }
         // Lines with more on them, and config.toml, are the user's to edit.
@@ -775,7 +788,7 @@ mod tests {
         std::fs::write(&empty, "").unwrap();
         let mut file = SettingsFile::load(&empty).unwrap();
         put(&mut file.value, Provider::Claude, CMD).unwrap();
-        file.save("add the hook").unwrap();
+        file.save().unwrap();
         assert!(std::fs::read_to_string(&empty).unwrap().ends_with("}\n"));
     }
 
@@ -804,7 +817,7 @@ mod tests {
 
         let mut file = SettingsFile::load(&link).unwrap();
         put(&mut file.value, Provider::Claude, CMD).unwrap();
-        file.save("add the hook").unwrap();
+        file.save().unwrap();
 
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         assert_eq!(
@@ -825,7 +838,7 @@ mod tests {
         std::os::unix::fs::symlink(dir.path().join("missing/target.json"), &link).unwrap();
         let mut file = SettingsFile::load(&link).unwrap();
         put(&mut file.value, Provider::Claude, CMD).unwrap();
-        assert!(file.save("add the hook").is_err());
+        assert!(file.save().is_err());
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
     }
 
@@ -911,7 +924,7 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
         let mut file = SettingsFile::load(&path).unwrap();
         put(&mut file.value, Provider::Claude, CMD).unwrap();
-        assert!(file.save("add the hook").unwrap_err().contains("read-only"));
+        assert!(file.save().unwrap_err().contains("read-only"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
     }
 
