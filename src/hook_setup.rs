@@ -38,47 +38,30 @@ fn settings_file(provider: Provider) -> Option<PathBuf> {
     }
 }
 
-/// The hook line as the tool will run it: plain `agnt` when the `agnt` on
-/// `PATH` is this binary, so the line works for every agnt the user puts
-/// there later and reads the same on every machine; otherwise this binary's
-/// full path, so the hook runs the agnt that installed it. A full path is
-/// refused where someone else could swap the binary, since the tool runs it
-/// on every prompt.
+/// The hook line as the tool will run it: this binary's full path when it
+/// is named `agnt` and is not the `agnt` on `PATH`, so the hook runs the
+/// agnt that installed it; plain `agnt` otherwise, so the line keeps working
+/// across upgrades (and through a wrapper script named `agnt`). Either way
+/// the binary is refused where someone else could swap it, since the tool
+/// runs it on every permission prompt.
 fn hook_command(provider: Provider) -> Result<String, String> {
     let this = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
     let on_path = find_in_absolute_path("agnt").and_then(|p| p.canonicalize().ok());
-    let program = match this {
-        Some(exe) if on_path.as_ref() != Some(&exe) => {
-            // agnt knows its hook by the name `agnt`; under another name it
-            // would add the hook again on every run and never take it out.
-            if exe.file_name().and_then(|n| n.to_str()) != Some("agnt") {
-                let on = on_path
-                    .as_ref()
-                    .map_or("none".to_string(), |p| p.display().to_string());
-                return Err(format!(
-                    "this agnt is {}, which is not named `agnt` and is not the `agnt` on your PATH ({on}), so agnt could not find its hook again later. Run the `agnt` on your PATH, or name this file `agnt`",
-                    exe.display()
-                ));
-            }
-            if let Some(why) = unsafe_place(&exe) {
-                return Err(format!(
-                    "this agnt ({}) is in a place {why}, and the hook would run it on every permission prompt. Put agnt in a directory only you can change, such as ~/.local/bin on your PATH, and run this again",
-                    exe.display()
-                ));
-            }
-            let exe = exe
-                .to_str()
-                .ok_or("this agnt's path is not UTF-8, so no hook line can name it")?;
-            codex::shell_quote(exe)
+    let (exe, program) = match (this, on_path) {
+        (Some(exe), on) if exe.file_name() == Some("agnt".as_ref()) && on.as_ref() != Some(&exe) => {
+            let line = exe.to_str().map(codex::shell_quote);
+            let line = line.ok_or("this agnt's path is not UTF-8, so no hook line can name it")?;
+            (exe, line)
         }
-        Some(_) => "agnt".to_string(),
-        None if on_path.is_some() => "agnt".to_string(),
-        None => {
-            return Err(
-                "agnt could not tell where this binary is, and there is no `agnt` on PATH".to_string(),
-            );
-        }
+        (_, Some(on)) => (on, "agnt".to_string()),
+        (_, None) => return Err("there is no `agnt` on your PATH for the hook to run.\n  Put agnt on your PATH and run this again".to_string()),
     };
+    if let Some(why) = unsafe_place(&exe) {
+        return Err(format!(
+            "the hook would run {} on every permission prompt, and it is in a place {why}.\n  Put agnt in a directory only you can change, such as ~/.local/bin, and run this again",
+            exe.display()
+        ));
+    }
     Ok(format!("{program} hook permission {}", provider.as_str()))
 }
 
@@ -141,53 +124,34 @@ fn shell_words(line: &str) -> Vec<String> {
     words
 }
 
-/// Whether `word` names agnt: plain `agnt`, or a path to a file of that name.
-fn names_agnt(word: &str) -> bool {
-    word.rsplit('/').next() == Some("agnt")
-}
-
-/// Whether a hook line runs agnt's permission hook for `provider`, by
-/// whatever path to agnt it names, first on the line or after `env`
-/// settings (`env X=1`, `X=1`), with anything after it (a redirection).
-fn is_agnt_hook(command: &str, provider: Provider) -> bool {
-    let words = shell_words(command);
-    let start = words
-        .iter()
-        .take_while(|w| *w == "env" || w.contains('='))
-        .count();
-    words.get(start).is_some_and(|w| names_agnt(w))
-        && words
-            .get(start + 1..start + 4)
-            .is_some_and(|w| w == ["hook", "permission", provider.as_str()])
-}
-
-/// The agnt a hook line names when the line is agnt's hook and nothing
-/// else, the form agnt writes. Only such a line is agnt's to replace or take
-/// out; one that runs more is the user's own.
-fn own_hook(command: &str, provider: Provider) -> Option<String> {
+/// How a hook line runs agnt's permission hook for `provider`, if it does:
+/// the agnt it names (plain `agnt` or a path to a file of that name), first
+/// on the line, and whether the line is that alone, the form agnt writes.
+/// Only such a line is agnt's to take out; one with more on it (a
+/// redirection, say) is the user's.
+fn agnt_line(command: &str, provider: Provider) -> Option<(String, bool)> {
     let mut words = shell_words(command);
-    let ours =
-        words.len() == 4 && names_agnt(&words[0]) && words[1..] == ["hook", "permission", provider.as_str()];
-    ours.then(|| words.swap_remove(0))
-}
-
-/// Whether a hook line is agnt's own and names an agnt that is surely
-/// gone: an absolute path that is no longer an executable file (a build
-/// directory cleaned, a store path collected). A path the shell expands
-/// (`$HOME/...`, `~/...`) or resolves later (plain `agnt`) is not judged.
-fn is_gone_hook(command: &str, provider: Provider) -> bool {
-    own_hook(command, provider).is_some_and(|agnt| {
-        agnt.starts_with('/') && !agnt.contains(['$', '`']) && !is_executable(Path::new(&agnt))
+    let ours = words.len() >= 4
+        && words[0].rsplit('/').next() == Some("agnt")
+        && words[1..4] == ["hook", "permission", provider.as_str()];
+    ours.then(|| {
+        let alone = words.len() == 4;
+        (words.swap_remove(0), alone)
     })
 }
 
-/// The first of `lines` that runs an agnt that is gone, with the way out.
-fn gone_note(lines: &[String], provider: Provider) -> Option<String> {
-    let line = lines.iter().find(|c| is_gone_hook(c, provider))?;
-    Some(format!(
-        "`{line}` runs an agnt that is no longer there to run; run `agnt hook uninstall {p}`, then `agnt hook install {p}`, to replace it",
-        p = provider.as_str()
-    ))
+fn is_agnt_hook(command: &str, provider: Provider) -> bool {
+    agnt_line(command, provider).is_some()
+}
+
+/// Whether a hook line names an agnt that is surely gone: an absolute path
+/// that is no longer an executable file (a build directory cleaned, a store
+/// path collected). A path the shell expands (`$HOME/...`) or finds later
+/// (plain `agnt`) is not judged.
+fn is_gone_hook(command: &str, provider: Provider) -> bool {
+    agnt_line(command, provider).is_some_and(|(agnt, _)| {
+        agnt.starts_with('/') && !agnt.contains(['$', '`']) && !is_executable(Path::new(&agnt))
+    })
 }
 
 /// Every hook entry (`{"type": "command", "command": ...}`) under
@@ -267,7 +231,11 @@ fn remove(root: &mut Value, provider: Provider) -> usize {
             continue;
         };
         let before = list.len();
-        list.retain(|h| !command_of(h).is_some_and(|c| own_hook(c, provider).is_some()));
+        list.retain(|h| {
+            !command_of(h)
+                .and_then(|c| agnt_line(c, provider))
+                .is_some_and(|(_, alone)| alone)
+        });
         if list.len() < before {
             removed += before - list.len();
             if list.is_empty() {
@@ -398,11 +366,6 @@ fn indent_of(text: &str) -> &str {
 /// Codex's step before it runs a hook it has not seen.
 const CODEX_TRUST: &str = "open /hooks in Codex and trust it, if you have not";
 
-/// Whether Claude Code's settings turn every hook off.
-fn hooks_off(file: &Value) -> bool {
-    file.get("disableAllHooks").and_then(Value::as_bool) == Some(true)
-}
-
 /// Where a provider's hook stands, for `agnt doctor`.
 pub fn describe_state(provider: Provider) -> String {
     let Some(path) = settings_file(provider) else {
@@ -415,19 +378,20 @@ pub fn describe_state(provider: Provider) -> String {
         Ok(f) => f.value,
         Err(e) => return format!("✗ {}", e.trim_end_matches("; left as it is")),
     };
+    let p = provider.as_str();
     let found = agnt_hooks(&file, provider);
     let note = match provider {
-        _ if hooks_off(&file) => "; but `disableAllHooks` is on there",
+        _ if file.get("disableAllHooks") == Some(&Value::Bool(true)) => "; but `disableAllHooks` is on there",
         Provider::Codex => "; Codex runs it once you trust it in /hooks",
         Provider::Claude => "",
     };
-    match (gone_note(&found, provider), found.first()) {
-        (Some(gone), _) => format!("✗ in {}: {gone}", path.display()),
-        (None, Some(cmd)) => format!("installed in {} (`{cmd}`){note}", path.display()),
-        (None, None) => format!(
-            "not installed (`agnt hook install {}` adds it)",
-            provider.as_str()
+    match found.iter().find(|c| is_gone_hook(c, provider)).or(found.first()) {
+        Some(cmd) if is_gone_hook(cmd, provider) => format!(
+            "✗ `{cmd}` in {} names an agnt that is no longer there; `agnt hook uninstall {p}`, then `agnt hook install {p}`, replace it",
+            path.display()
         ),
+        Some(cmd) => format!("installed in {} (`{cmd}`){note}", path.display()),
+        None => format!("not installed (`agnt hook install {p}` adds it)"),
     }
 }
 
@@ -458,11 +422,11 @@ fn has_inline_hook(toml: &str) -> bool {
             return false;
         };
         // A `#` inside a quoted command is rare enough to ignore.
-        let value = value.split('#').next().unwrap_or_default();
-        is_agnt_hook(
-            value.trim().trim_matches(|c| c == '"' || c == '\''),
-            Provider::Codex,
-        )
+        let value = value.split('#').next().unwrap_or_default().trim();
+        let unquoted = ['"', '\'']
+            .iter()
+            .find_map(|&q| value.strip_prefix(q)?.strip_suffix(q));
+        is_agnt_hook(unquoted.unwrap_or(value), Provider::Codex)
     })
 }
 
@@ -561,7 +525,7 @@ pub fn install(named: &[Provider]) -> ExitCode {
         let command = match change {
             Change::Present(found) => {
                 println!("{name}: already in {} (`{}`)", path.display(), found[0]);
-                return gone_note(&found, provider).map_or(Ok(()), Err);
+                return Ok(());
             }
             Change::Added(command) => command,
         };
@@ -576,7 +540,7 @@ pub fn install(named: &[Provider]) -> ExitCode {
         if !command.starts_with("agnt ") {
             println!("  It names this agnt by its path, since `agnt` on PATH is another one or none.");
         }
-        if provider == Provider::Claude && hooks_off(&file.value) {
+        if file.value.get("disableAllHooks") == Some(&Value::Bool(true)) {
             println!(
                 "  `disableAllHooks` is on in {}, so no hook runs until you turn it off.",
                 path.display()
@@ -605,7 +569,7 @@ pub fn uninstall(named: &[Provider]) -> ExitCode {
     each_tool(providers, |provider, name, path| {
         let mut file = SettingsFile::load(path)?;
         if remove(&mut file.value, provider) == 0 {
-            println!("{name}: no agnt hook line to take out of {}", path.display());
+            println!("{name}: no line agnt added in {}", path.display());
         } else {
             file.save()?;
             println!("{name}: took the agnt hook out of {}", path.display());
@@ -662,7 +626,6 @@ mod tests {
             "'/Users/a b/agnt' hook permission claude",
             "  agnt  hook permission claude ",
             "agnt hook permission claude 2>/dev/null",
-            "env RUST_LOG=off agnt hook permission claude",
         ] {
             assert!(is_agnt_hook(yes, Provider::Claude), "{yes:?}");
         }
@@ -674,6 +637,8 @@ mod tests {
             "echo agnt hook",
             "echo agnt hook permission claude",
             "my-logger && agnt hook permission claude",
+            // agnt must come first; a line wrapped another way is the user's.
+            "env RUST_LOG=off agnt hook permission claude",
         ] {
             assert!(!is_agnt_hook(no, Provider::Claude), "{no:?}");
         }
@@ -688,11 +653,6 @@ mod tests {
         assert!(!gone("\"$HOME\"/bin/agnt hook permission claude"));
         assert!(!gone("~/bin/agnt hook permission claude"));
         assert!(!gone("agnt hook permission claude"));
-        // Not agnt's own line, so not agnt's to replace.
-        assert!(!gone("env X=1 /nonexistent/agnt hook permission claude"));
-        assert!(!gone(
-            "/nonexistent/agnt hook permission claude 2>>/tmp/log; notify-send x"
-        ));
         let (_dir, mine) = fake_agnt();
         assert!(!gone(&mine));
     }
@@ -702,8 +662,8 @@ mod tests {
         for path in ["/tmp/o'b/agnt", "/tmp/a  b/agnt", "/tmp/a\\b/agnt", "/x/agnt"] {
             let line = format!("{} hook permission claude", codex::shell_quote(path));
             assert_eq!(
-                own_hook(&line, Provider::Claude),
-                Some(path.to_string()),
+                agnt_line(&line, Provider::Claude),
+                Some((path.to_string(), true)),
                 "{line}"
             );
         }
@@ -725,7 +685,7 @@ mod tests {
             Ok(Change::Present(vec![gone.clone()]))
         );
         assert_eq!(root, before);
-        assert!(gone_note(&[gone], Provider::Claude).is_some());
+        assert!(is_gone_hook(&gone, Provider::Claude));
     }
 
     #[test]
