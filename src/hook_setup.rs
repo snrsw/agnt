@@ -41,30 +41,38 @@ fn settings_file(provider: Provider) -> Option<PathBuf> {
 /// The hook line as the tool will run it. Plain `agnt` keeps working
 /// across upgrades and through a wrapper script, so it is used when `agnt`
 /// on `PATH` is what runs; the full path is used for an agnt run from
-/// elsewhere, and when `PATH` has a relative entry, through which plain
-/// `agnt` could find a file in the project the tool runs in. Either way the
+/// elsewhere, and when plain `agnt` could find another file first: through
+/// a relative `PATH` entry (in the project the tool runs in) or one others
+/// can write. Either way the
 /// binary is refused where someone else could swap it, since the tool runs
 /// it on every permission prompt.
 fn hook_command(provider: Provider) -> Result<String, String> {
     let this = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
     let found = find_in_absolute_path("agnt");
     let on_path = found.as_ref().and_then(|p| p.canonicalize().ok());
-    let relative =
-        std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| !d.is_absolute()));
-    let (binary, by_path) = match (this, found) {
+    let dir = found.as_deref().and_then(Path::parent);
+    let shadowed = std::env::var_os("PATH").is_some_and(|p| {
+        std::env::split_paths(&p)
+            .take_while(|d| Some(d.as_path()) != dir)
+            .any(|d| {
+                let there = d.ancestors().find(|a| a.exists());
+                !d.is_absolute() || there.is_none_or(|a| unsafe_place(a).is_some())
+            })
+    });
+    let (binary, full_path) = match (this, found) {
         (Some(exe), _) if exe.file_name() == Some("agnt".as_ref()) && on_path.as_ref() != Some(&exe) => (exe, true),
-        (_, Some(found)) => (found, relative),
+        (_, Some(found)) => (found, shadowed),
         (_, None) => return Err("there is no `agnt` on your PATH for the hook to run.\n  Put agnt on your PATH and run this again".to_string()),
     };
     // From where PATH finds it, so every link on the way is judged too.
     if let Some((place, why)) = unsafe_place(&binary) {
         return Err(format!(
-            "the hook would run {} on every permission prompt, and {} is {why}.\n  Put agnt in a directory only you can change, such as ~/.local/bin, and run this again",
+            "the hook would run {} on every permission prompt, and {} is {why}.\n  Put agnt in a directory only you can change, such as ~/.local/bin (`chmod go-w` makes a directory of yours one), and run this again",
             binary.display(),
             place.display()
         ));
     }
-    let program = match by_path {
+    let program = match full_path {
         false => "agnt".to_string(),
         true => binary
             .to_str()
@@ -97,7 +105,7 @@ fn unsafe_place(path: &Path) -> Option<(PathBuf, &'static str)> {
         } else {
             meta.mode()
         };
-        let store = mode & 0o1000 != 0 && mode & 0o002 == 0 && meta.uid() == 0;
+        let store = meta.is_dir() && mode & 0o1000 != 0 && mode & 0o002 == 0 && meta.uid() == 0;
         if mode & 0o022 != 0 && !store {
             return Err((path.into(), "changeable by other users or your group"));
         }
@@ -436,8 +444,9 @@ fn has_inline_hook(toml: &str) -> bool {
         .any(|l| !l.trim_start().starts_with('#') && l.contains("agnt hook permission codex"))
 }
 
-/// Whether root is about to write among another user's settings: the file,
-/// or the directory it is or would be in, is theirs. The file would end up
+/// Whether root is about to write among another user's settings: the file
+/// or the directory it is or would be in (the first two places that exist,
+/// going up) is theirs. The file would end up
 /// root's, and the tool could no longer write its own settings.
 #[cfg(unix)]
 fn someone_elses(path: &Path) -> bool {
@@ -548,7 +557,7 @@ pub fn install(named: &[Provider]) -> ExitCode {
         changed = true;
         println!("{name}: added `{command}` to {}", path.display());
         if !command.starts_with("agnt ") {
-            println!("  It names agnt by its full path, since plain `agnt` could run another one.");
+            println!("  It names agnt by its full path, since plain `agnt` could find another one first.");
         }
         if file.value.get("disableAllHooks") == Some(&Value::Bool(true)) {
             println!(

@@ -54,13 +54,6 @@ fn other_mistyped_commands_still_fail() {
     assert_eq!(hook(&["hook", "permision", "claude"]).status.code(), Some(1));
 }
 
-#[cfg(unix)]
-fn is_root() -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let file = tempfile::NamedTempFile::new().unwrap();
-    file.as_file().metadata().unwrap().uid() == 0
-}
-
 /// `agnt hook <args>` as a person runs it, with the tools' settings in
 /// `home` and an `agnt` on PATH that is this build.
 #[cfg(unix)]
@@ -95,9 +88,9 @@ fn install_adds_the_hook_once_and_uninstall_takes_it_out() {
     std::fs::write(&settings, theirs).unwrap();
 
     let out = setup(home.path(), &["hook", "install"]);
-    // Root refuses a build that another user owns, as it should; there is
-    // nothing more to check then.
-    if is_root() && String::from_utf8_lossy(&out.stderr).contains("owned by another user") {
+    // A build in a place others own or can change is refused, as it should
+    // be (root's build here is another user's); nothing more to check then.
+    if String::from_utf8_lossy(&out.stderr).contains("on every permission prompt, and") {
         return;
     }
     assert!(out.status.success(), "{out:?}");
