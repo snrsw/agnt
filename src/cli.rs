@@ -87,7 +87,7 @@ pub enum Command {
 #[derive(Subcommand, Debug)]
 pub enum Hook {
     /// Add the permission hook to Claude Code's and Codex's user settings
-    /// (both that are found, or the ones named)
+    /// (every one found, or those named)
     Install { providers: Vec<Provider> },
     /// Take agnt's permission hook out of those settings
     Uninstall { providers: Vec<Provider> },
