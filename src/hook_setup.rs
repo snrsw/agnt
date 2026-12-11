@@ -62,7 +62,7 @@ fn hook_command(provider: Provider) -> Result<String, String> {
             }
             if let Some(why) = unsafe_place(&exe) {
                 return Err(format!(
-                    "this agnt ({}) is in a place {why}, and the hook would run it on every permission prompt. Put agnt where only you can change it, such as a directory on your PATH, and run this again",
+                    "this agnt ({}) is in a place {why}, and the hook would run it on every permission prompt. Put agnt in a directory only you can change, such as ~/.local/bin on your PATH, and run this again",
                     exe.display()
                 ));
             }
@@ -84,8 +84,8 @@ fn hook_command(provider: Provider) -> Result<String, String> {
 
 /// Why `exe` is no place to run a hook from: it, or a directory above it,
 /// belongs to someone other than the user or root, or others may change it.
-/// A shared sticky directory such as `/tmp` is fine: its sticky bit keeps
-/// others from renaming or replacing what the user put there.
+/// That includes a sticky directory such as `/tmp`: once it is emptied,
+/// anyone may put a file at the path the hook names.
 #[cfg(unix)]
 fn unsafe_place(exe: &Path) -> Option<&'static str> {
     use std::os::unix::fs::MetadataExt;
@@ -97,8 +97,7 @@ fn unsafe_place(exe: &Path) -> Option<&'static str> {
         if meta.uid() != me && meta.uid() != 0 {
             return Some("another user owns");
         }
-        let sticky = meta.mode() & 0o1000 != 0;
-        if meta.mode() & 0o022 != 0 && !(meta.is_dir() && sticky) {
+        if meta.mode() & 0o022 != 0 {
             return Some("other users, or your group, can change");
         }
     }
@@ -186,7 +185,7 @@ fn is_gone_hook(command: &str, provider: Provider) -> bool {
 fn gone_note(lines: &[String], provider: Provider) -> Option<String> {
     let line = lines.iter().find(|c| is_gone_hook(c, provider))?;
     Some(format!(
-        "`{line}` runs an agnt that is gone; run `agnt hook uninstall {p}`, then `agnt hook install {p}`, to replace it",
+        "`{line}` runs an agnt that is no longer there to run; run `agnt hook uninstall {p}`, then `agnt hook install {p}`, to replace it",
         p = provider.as_str()
     ))
 }
@@ -318,7 +317,8 @@ impl SettingsFile {
         };
         let text = text.filter(|t| !t.trim().is_empty());
         let value = match text.as_deref() {
-            Some(t) => serde_json::from_str(t).map_err(|e| {
+            // A byte-order mark is not JSON, but some editors write one.
+            Some(t) => serde_json::from_str(t.trim_start_matches('\u{feff}')).map_err(|e| {
                 format!(
                     "{} is not JSON agnt can read ({e}); left as it is",
                     path.display()
@@ -360,7 +360,7 @@ impl SettingsFile {
         // A link into a store a tool such as home-manager writes is the
         // usual reason a settings file cannot be written.
         let fail = |why: String| {
-            if real == self.path {
+            if !link {
                 format!("{} {why}", self.path.display())
             } else {
                 format!(
@@ -856,13 +856,20 @@ mod tests {
     #[test]
     fn a_binary_others_can_change_is_no_place_for_a_hook() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        // Under the build directory, whose own place may be fine or not.
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(&target).unwrap();
         let exe = dir.path().join("agnt");
         std::fs::write(&exe, "").unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(unsafe_place(&exe), None);
+        if unsafe_place(&target).is_none() {
+            assert_eq!(unsafe_place(&exe), None);
+        }
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(unsafe_place(&exe).is_some());
+        // Sticky does not help: once the file is gone, anyone may put one there.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o1777)).unwrap();
         assert!(unsafe_place(&exe).is_some());
     }
 

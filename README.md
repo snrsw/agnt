@@ -62,9 +62,14 @@ To turn it on, run:
 agnt hook install
 ```
 
-It adds the hook to your user settings for Claude Code (`~/.claude/settings.json`) and Codex (`~/.codex/hooks.json`), whichever are on this machine (name one to pick it: `agnt hook install codex`). It leaves your other settings and hooks alone and keeps the files' key order and indentation (JSON it rewrites in the usual form: inline arrays spread over lines, escapes and numbers written plainly). It adds the hook only once however often you run it, and leaves a file it cannot read as it is. It never changes a hook already there; if that hook runs an agnt that has since gone (a cleaned build directory, say), it says so and how to replace it.
+It adds the hook to your user settings for Claude Code (`~/.claude/settings.json`) and Codex (`~/.codex/hooks.json`), whichever are on this machine (name one to pick it: `agnt hook install codex`; `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are followed).
 
-The hook line says plain `agnt` when the `agnt` on your PATH is the one you ran, so it keeps working across upgrades; Claude Code and Codex then need agnt on the PATH they run with (a tool started from a desktop launcher may not have your shell's PATH). Otherwise it names the binary's full path, which must be a file named `agnt`. **Codex asks you to trust a new hook once: open `/hooks` in Codex and trust it.** A settings file that is read-only is left alone, with the lines to add printed instead. `agnt hook uninstall` takes the hook out again (a line you wrote with more on it stays, and it tells you so), and `agnt doctor` shows where it is installed. `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are followed.
+**Codex asks you to trust a new hook once: open `/hooks` in Codex and trust it.**
+
+- **Your settings stay.** Other settings and hooks, key order and indentation are kept; JSON it rewrites comes back in the usual form (inline arrays spread over lines, escapes and numbers written plainly). A file it cannot read, or that is read-only, is left as it is, with the lines to add printed instead.
+- **Once.** Run it again and nothing changes. A hook already there is never rewritten; if it names an agnt that is no longer there (a cleaned build directory, say), it tells you how to replace it.
+- **The hook line** says plain `agnt` when the `agnt` on your PATH is the one you ran, so upgrades keep working; Claude Code and Codex then need agnt on the PATH they run with (a tool started from a desktop launcher may not have your shell's PATH). Otherwise it names this binary's full path, which must be a file named `agnt` in a directory only you can change (not `/tmp`).
+- **`agnt hook uninstall`** takes the hook out again; a line you wrote with more on it stays, and it tells you so. **`agnt doctor`** shows where it is installed.
 
 If a settings file is a link into a store agnt cannot write (home-manager, for instance), `agnt hook install` says so and prints the lines to add there yourself:
 
