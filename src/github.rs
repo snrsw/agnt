@@ -25,6 +25,14 @@ pub const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// lists the newest first.
 const LOOKUP_LIMIT: &str = "10";
 
+/// Set for each lookup: gh never prompts, nor checks for its own updates.
+const LOOKUP_ENV: [(&str, &str); 2] = [("GH_PROMPT_DISABLED", "1"), ("GH_NO_UPDATE_NOTIFIER", "1")];
+
+/// Dropped from agnt's own environment for each lookup. `GH_REPO` would point
+/// gh at that repository instead of the session's directory. `GH_HOST` stays:
+/// it names the GitHub Enterprise host the user signs in to.
+const LOOKUP_DROP: [&str; 1] = ["GH_REPO"];
+
 pub fn gh_binary() -> Option<PathBuf> {
     find_in_path(BINARY)
 }
@@ -65,8 +73,7 @@ pub async fn pr_for_branch(cwd: &Path, branch: &str) -> Result<Option<Link>, Ada
         "--json",
         "url,number,state",
     ];
-    let env = [("GH_PROMPT_DISABLED", "1"), ("GH_NO_UPDATE_NOTIFIER", "1")];
-    let out = run_read_only_env(&gh, &args, Some(cwd), LOOKUP_TIMEOUT, &env).await?;
+    let out = run_read_only_env(&gh, &args, Some(cwd), LOOKUP_TIMEOUT, &LOOKUP_ENV, &LOOKUP_DROP).await?;
     let prs = parse_pr_list(&out.stdout)?;
     pick(&prs, branch)
 }
@@ -125,6 +132,13 @@ mod tests {
 
     fn list(prs: &[String]) -> String {
         format!("[{}]", prs.join(","))
+    }
+
+    #[test]
+    fn a_lookup_asks_about_the_sessions_directory_not_gh_repo() {
+        assert!(LOOKUP_DROP.contains(&"GH_REPO"));
+        assert!(!LOOKUP_DROP.contains(&"GH_HOST"));
+        assert!(LOOKUP_ENV.iter().all(|(k, _)| !k.starts_with("GH_REPO")));
     }
 
     #[test]
