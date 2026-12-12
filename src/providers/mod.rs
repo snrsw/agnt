@@ -7,6 +7,7 @@
 
 pub mod claude;
 pub mod codex;
+pub mod codex_app;
 pub mod process;
 
 use std::path::{Path, PathBuf};
@@ -83,6 +84,9 @@ pub enum StopResult {
     Confirmed,
     /// Stop was requested; termination must be observed separately.
     Requested { note: String },
+    /// Only the current turn was stopped; the session stays open and can
+    /// take the next one. Codex's stop.
+    Interrupted { note: String },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -128,8 +132,18 @@ pub trait Adapter: Send + Sync {
 
     async fn discover(&self) -> Result<Discovery, AdapterError>;
 
-    /// Refresh runtime state for known keys.
+    /// Refresh runtime state for known keys. A key left out of the answer
+    /// has no state the provider can assert.
     async fn observe(&self, keys: &[SessionKey]) -> Result<Vec<RuntimeUpdate>, AdapterError>;
+
+    /// Whether the refresh timer polls this provider with `observe` rather
+    /// than `discover`. Claude's listing is its observation and also picks
+    /// up sessions started elsewhere, so the timer lists again. Codex's
+    /// discovery walks history files a timer would rescan for nothing, so
+    /// only its runtime state is polled.
+    fn polls_by_observe(&self) -> bool {
+        false
+    }
 
     /// Short content, capped at `max_chars`. `Ok(None)` when nothing is available.
     async fn preview(&self, key: &SessionKey, max_chars: usize) -> Result<Option<String>, AdapterError>;

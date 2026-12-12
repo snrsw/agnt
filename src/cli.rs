@@ -64,7 +64,7 @@ pub enum Command {
     Hide { id: String },
     /// Show a hidden session again
     Restore { id: String },
-    /// Stop a running session
+    /// Stop a running session (Codex: interrupt its current turn; the session stays open)
     Stop { id: String },
     /// Permanently delete a session through the provider's CLI
     Delete {
@@ -177,6 +177,10 @@ async fn run_command(paths: Paths, cmd: Command) -> anyhow::Result<ExitCode> {
                 }
                 Ok(providers::StopResult::Requested { note }) => {
                     println!("stop requested (not yet confirmed): {key}: {note}");
+                    Ok(ExitCode::SUCCESS)
+                }
+                Ok(providers::StopResult::Interrupted { note }) => {
+                    println!("current turn stopped: {key}: {note}");
                     Ok(ExitCode::SUCCESS)
                 }
                 Err(e) => unsupported_or_fail(e),

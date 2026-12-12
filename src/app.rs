@@ -20,7 +20,9 @@ use crate::model::{
     Origin, Provider, Runtime, RuntimeState, Session, SessionKey, SessionMeta, SessionView, View, Workspace,
     session::sort_views,
 };
-use crate::providers::{Adapter, AdapterError, AttachPlan, Discovery, StartOutcome, StartRequest};
+use crate::providers::{
+    Adapter, AdapterError, AttachPlan, Discovery, RuntimeUpdate, StartOutcome, StartRequest,
+};
 use crate::shell::{self, PtyShell};
 use crate::storage::{self, CacheStore, MetadataStore, Paths};
 use crate::terminal::{self, InputGate, TerminalGuard};
@@ -34,6 +36,12 @@ pub enum AppEvent {
     Discovered {
         provider: Provider,
         result: Result<Discovery, AdapterError>,
+    },
+    /// Runtime state for `keys`, from a provider the timer polls with
+    /// `observe`. A key missing from the result is no longer seen running.
+    Observed {
+        keys: Vec<SessionKey>,
+        result: Result<Vec<RuntimeUpdate>, AdapterError>,
     },
     RefreshDone,
     Previewed {
@@ -425,9 +433,10 @@ pub struct App {
     /// the user could not read is not allowed, and whether a request fits
     /// is worked out for this size, as drawing does.
     screen: ratatui::layout::Rect,
-    /// Providers whose running sessions agnt can attach to, as their
-    /// adapters say. Enter on another's permission request leaves it to the
-    /// terminal the session runs in.
+    /// Providers whose permission requests Enter answers by attaching to
+    /// the session: those whose adapters can attach, except Codex (see
+    /// `run_tui`). Enter on another's request leaves it to the terminal the
+    /// session runs in. Enter on a live row attaches whatever this says.
     attachable: BTreeSet<Provider>,
     store: MetadataStore,
     cache: CacheStore,
@@ -981,6 +990,57 @@ impl App {
                         at: now,
                     },
                 );
+            }
+        }
+        self.ensure_selection_near(&before);
+    }
+
+    /// Apply a timer's `observe` of `keys`. Rows only change state: the set
+    /// of sessions is discovery's to change. A row the answer leaves out is
+    /// no longer seen running, so one that was goes back to Unknown rather
+    /// than keep a state nobody reports. A failed observation marks the rows
+    /// it asserted something about stale, as a failed listing does.
+    pub fn apply_observed(
+        &mut self,
+        keys: Vec<SessionKey>,
+        result: Result<Vec<RuntimeUpdate>, AdapterError>,
+    ) {
+        let now = Utc::now();
+        let before = self.session_keys_in_order();
+        match result {
+            Ok(updates) => {
+                let mut by_key: BTreeMap<SessionKey, Runtime> =
+                    updates.into_iter().map(|u| (u.key, u.runtime)).collect();
+                for key in keys {
+                    if self.deleted_during_refresh.contains(&key) {
+                        continue;
+                    }
+                    let Some(s) = self.sessions.get_mut(&key) else {
+                        continue;
+                    };
+                    match by_key.remove(&key) {
+                        Some(runtime) => s.runtime = runtime,
+                        None if s.runtime.state != RuntimeState::Unknown => {
+                            s.runtime = Runtime::observed(
+                                RuntimeState::Unknown,
+                                format!("no longer reported running by {}", key.provider.label()),
+                                now,
+                            );
+                        }
+                        None => continue,
+                    }
+                    let s = s.clone();
+                    self.note_waiting(&s);
+                }
+            }
+            Err(e) => {
+                for key in keys {
+                    if let Some(s) = self.sessions.get_mut(&key)
+                        && s.runtime.state != RuntimeState::Unknown
+                    {
+                        s.runtime.mark_stale(format!("observe failed: {e}"));
+                    }
+                }
             }
         }
         self.ensure_selection_near(&before);
@@ -1840,6 +1900,7 @@ impl App {
                     let _ = self.save_cache();
                 }
             }
+            AppEvent::Observed { keys, result } => self.apply_observed(keys, result),
             AppEvent::RefreshDone => {
                 let announced = !self.refresh_quiet;
                 self.deleted_during_refresh.clear();
@@ -1976,23 +2037,37 @@ fn notice_sequence(text: &str) -> String {
 
 /// Ask each provider for its sessions. Discovery carries every session's
 /// runtime state, so a refresh does not also call `observe`: for Claude that
-/// ran `claude agents --json` twice more, for the same answer.
+/// ran `claude agents --json` twice more, for the same answer. Codex's
+/// discovery asks its daemon itself.
 fn spawn_refresh(app: &mut App, adapters: &[Arc<dyn Adapter>], tx: mpsc::Sender<AppEvent>) {
     if app.begin_refresh() {
-        spawn_discovery(adapters, tx);
+        spawn_polls(adapters.iter().cloned().map(Poll::Discover).collect(), tx);
     }
 }
 
-fn spawn_discovery(adapters: &[Arc<dyn Adapter>], tx: mpsc::Sender<AppEvent>) {
-    let adapters: Vec<Arc<dyn Adapter>> = adapters.to_vec();
+/// One provider's part of a refresh.
+enum Poll {
+    Discover(Arc<dyn Adapter>),
+    Observe(Arc<dyn Adapter>, Vec<SessionKey>),
+}
+
+fn spawn_polls(polls: Vec<Poll>, tx: mpsc::Sender<AppEvent>) {
     tokio::spawn(async move {
         let mut set = JoinSet::new();
-        for adapter in adapters {
+        for poll in polls {
             let tx = tx.clone();
             set.spawn(async move {
-                let provider = adapter.provider();
-                let result = adapter.discover().await;
-                let _ = tx.send(AppEvent::Discovered { provider, result }).await;
+                let event = match poll {
+                    Poll::Discover(adapter) => AppEvent::Discovered {
+                        provider: adapter.provider(),
+                        result: adapter.discover().await,
+                    },
+                    Poll::Observe(adapter, keys) => {
+                        let result = adapter.observe(&keys).await;
+                        AppEvent::Observed { keys, result }
+                    }
+                };
+                let _ = tx.send(event).await;
             });
         }
         while set.join_next().await.is_some() {}
@@ -2001,11 +2076,31 @@ fn spawn_discovery(adapters: &[Arc<dyn Adapter>], tx: mpsc::Sender<AppEvent>) {
 }
 
 /// The timer's refresh: only the providers that can see a session's state
-/// change, and without announcing itself.
+/// change, and without announcing itself. A provider whose discovery only
+/// rereads history is observed instead, for the rows already listed.
 fn spawn_auto_refresh(app: &mut App, adapters: &[Arc<dyn Adapter>], tx: mpsc::Sender<AppEvent>) {
-    if !adapters.is_empty() && app.begin_quiet_refresh() {
-        spawn_discovery(adapters, tx);
+    if adapters.is_empty() || !app.begin_quiet_refresh() {
+        return;
     }
+    let polls = adapters
+        .iter()
+        .cloned()
+        .map(|adapter| {
+            if adapter.polls_by_observe() {
+                let provider = adapter.provider();
+                let keys = app
+                    .sessions
+                    .keys()
+                    .filter(|k| k.provider == provider)
+                    .cloned()
+                    .collect();
+                Poll::Observe(adapter, keys)
+            } else {
+                Poll::Discover(adapter)
+            }
+        })
+        .collect();
+    spawn_polls(polls, tx);
 }
 
 /// Give the terminal to `plan` and take it back. Nobody sees the list
@@ -2134,15 +2229,19 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
 
     // Without a timer the list only changed on Ctrl+R, so a session that
     // started waiting on the user stayed out of "needs you". Only providers
-    // that can observe state are polled: Codex reads saved history, which a
-    // timer would rescan without learning anything new.
+    // that can observe state are polled. Codex is polled through its daemon
+    // alone: its saved history is what a timer would rescan for nothing.
     let mut polled = Vec::new();
     for adapter in &adapters {
         let caps = adapter.capabilities().await;
         if caps.observe.is_supported() {
             polled.push(adapter.clone());
         }
-        if caps.attach.is_supported() {
+        // Enter on a permission request attaches only where the attached
+        // session is known to show the request again. Codex sends it to the
+        // client that owns the turn, which `codex resume` need not be, so a
+        // Codex request is answered in the terminal it runs in.
+        if caps.attach.is_supported() && adapter.provider() != Provider::Codex {
             app.attachable.insert(adapter.provider());
         }
     }
@@ -2359,7 +2458,8 @@ mod tests {
         let paths = Paths::at(dir.path());
         CacheStore::new(&paths).save(&sessions).unwrap();
         let mut app = App::load(&paths);
-        // As the adapters say: Claude sessions can be attached to, Codex not.
+        // As `run_tui` sets it: Enter on a Claude request attaches; a Codex
+        // one is answered in the terminal it runs in.
         app.attachable.insert(Provider::Claude);
         app
     }
@@ -2370,6 +2470,95 @@ mod tests {
             scope_note: "test".into(),
             complete,
         }
+    }
+
+    fn observed(id: &str, state: RuntimeState) -> RuntimeUpdate {
+        RuntimeUpdate {
+            key: SessionKey::new(Provider::Codex, id),
+            runtime: Runtime::observed(state, "codex daemon", Utc::now()),
+        }
+    }
+
+    fn state_of(app: &App, id: &str) -> RuntimeState {
+        app.sessions[&SessionKey::new(Provider::Codex, id)].runtime.state
+    }
+
+    /// The timer's observe of Codex changes state only, and a thread that
+    /// leaves the daemon goes back to Unknown rather than keep its last state.
+    #[test]
+    fn an_observation_sets_state_and_clears_what_it_no_longer_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(
+            &dir,
+            vec![
+                session(Provider::Codex, "a", RuntimeState::Unknown),
+                session(Provider::Codex, "b", RuntimeState::Unknown),
+            ],
+        );
+        let keys = || {
+            vec![
+                SessionKey::new(Provider::Codex, "a"),
+                SessionKey::new(Provider::Codex, "b"),
+            ]
+        };
+
+        app.apply_observed(keys(), Ok(vec![observed("a", RuntimeState::Running)]));
+        assert_eq!(state_of(&app, "a"), RuntimeState::Running);
+        assert_eq!(state_of(&app, "b"), RuntimeState::Unknown);
+
+        // Starting to wait is news, as it is from a listing.
+        app.apply_observed(keys(), Ok(vec![observed("a", RuntimeState::WaitingInput)]));
+        assert_eq!(state_of(&app, "a"), RuntimeState::WaitingInput);
+        assert_eq!(app.started_waiting, vec![SessionKey::new(Provider::Codex, "a")]);
+
+        app.apply_observed(keys(), Ok(vec![]));
+        assert_eq!(state_of(&app, "a"), RuntimeState::Unknown);
+        assert_eq!(app.sessions.len(), 2, "observe never removes a row");
+
+        // An update for a row the list does not have adds nothing.
+        app.apply_observed(
+            vec![SessionKey::new(Provider::Codex, "z")],
+            Ok(vec![observed("z", RuntimeState::Idle)]),
+        );
+        assert_eq!(app.sessions.len(), 2);
+    }
+
+    #[test]
+    fn a_failed_observation_marks_asserted_rows_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session(Provider::Codex, "a", RuntimeState::Unknown)]);
+        let keys = vec![SessionKey::new(Provider::Codex, "a")];
+        app.apply_observed(keys.clone(), Ok(vec![observed("a", RuntimeState::Running)]));
+        app.apply_observed(
+            keys,
+            Err(AdapterError::Timeout {
+                command: "codex daemon thread/read".into(),
+                timeout_ms: 5000,
+            }),
+        );
+        let rt = &app.sessions[&SessionKey::new(Provider::Codex, "a")].runtime;
+        assert_eq!(rt.state, RuntimeState::Unknown);
+        assert_eq!(rt.last_known_state, Some(RuntimeState::Running));
+    }
+
+    /// A Codex row the daemon reports running opens with attach, like any
+    /// live row; one it does not report still asks.
+    #[test]
+    fn enter_on_a_codex_row_the_daemon_reports_attaches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session(Provider::Codex, "a", RuntimeState::Unknown)]);
+        let k = SessionKey::new(Provider::Codex, "a");
+        app.apply_observed(vec![k.clone()], Ok(vec![observed("a", RuntimeState::Idle)]));
+        app.selected = Some(k.clone());
+        assert_eq!(
+            app.handle_key(code(KeyCode::Enter)),
+            vec![Effect::Attach(k.clone())]
+        );
+
+        app.apply_observed(vec![k.clone()], Ok(vec![]));
+        app.mode = Mode::Normal;
+        assert!(app.handle_key(code(KeyCode::Enter)).is_empty());
+        assert!(matches!(app.mode, Mode::ChooseAction { .. }));
     }
 
     #[test]

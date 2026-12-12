@@ -1194,7 +1194,15 @@ fn draw_dialog(frame: &mut Frame, area: Rect, app: &App) {
                 "Permanently deletes the session through the tool's own CLI. This cannot be undone.".into(),
             );
             if *live {
-                lines.push("It is running: it is stopped first, then deleted.".into());
+                // Claude's delete stops the session first. Codex's stop only
+                // interrupts a turn, and its delete does not wait on that.
+                lines.push(match key.provider {
+                    crate::model::Provider::Codex => {
+                        "It is running in the Codex daemon: it is deleted without being interrupted first."
+                    }
+                    _ => "It is running: it is stopped first, then deleted.",
+                }
+                .into());
             }
             lines.push("Enter: delete   Esc: back   (typing goes back to the prompt)".into());
             ("Delete", lines)
@@ -1308,6 +1316,27 @@ mod tests {
         for height in 1..=3 {
             render(&app, 40, height);
         }
+    }
+
+    /// Codex's stop only interrupts a turn, and its delete does not stop
+    /// anything first, so the dialog does not promise a stop for it.
+    #[test]
+    fn the_delete_dialog_says_a_running_codex_session_is_not_stopped_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session("a", "x", RuntimeState::Running)]);
+        let claude = render_delete(&mut app, Provider::Claude);
+        assert!(claude.contains("stopped first"), "{claude}");
+        let codex = render_delete(&mut app, Provider::Codex);
+        assert!(codex.contains("without being interrupted"), "{codex}");
+        assert!(!codex.contains("stopped first"), "{codex}");
+    }
+
+    fn render_delete(app: &mut App, provider: Provider) -> String {
+        app.mode = crate::app::Mode::DeleteDialog {
+            key: SessionKey::new(provider, "a"),
+            live: true,
+        };
+        render(app, 120, 30)
     }
 
     /// A shell that has not drawn anything yet says so. Starting one costs
