@@ -9,9 +9,9 @@
 //! Because that reader sees files and not processes, a discovered session's
 //! state is always Unknown: a rollout file says a conversation existed, never
 //! that it is running now. `attach`, `stop`, and `observe` stay unsupported
-//! until the App Server protocol is validated (snrsw/agnt#35) — resuming a conversation
-//! is not the same as attaching to a running one, and guessing would risk a
-//! double execution.
+//! until the App Server protocol is validated (snrsw/agnt#35) — resuming a
+//! conversation is not the same as attaching to a running one, and guessing
+//! would risk a double execution.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
