@@ -12,6 +12,12 @@ sources:
   - id: readme
     resource: https://github.com/snrsw/agnt/blob/main/README.md
     title: README
+  - id: claude-rs
+    resource: https://github.com/snrsw/agnt/blob/main/src/providers/claude.rs
+    title: src/providers/claude.rs
+  - id: codex-rs
+    resource: https://github.com/snrsw/agnt/blob/main/src/providers/codex.rs
+    title: src/providers/codex.rs
 ---
 
 # Rule
@@ -32,12 +38,16 @@ Operations: discover, observe, preview, start, attach, resume, stop, delete.
 |---|---|---|
 | discover | Supported | Supported |
 | observe | Supported | Unsupported |
-| preview | Supported | Unsupported |
+| preview | Unsupported | Unsupported |
 | start | Supported | Supported |
 | attach | Supported | Unsupported |
 | resume | Supported | Supported |
 | stop | Supported | Unsupported |
 | delete | Supported | Supported |
 
+Neither provider supports `preview`, the short excerpt on a row. `claude logs` returns the terminal screen rather than the conversation, and the transcripts both tools write are read only for the [conversation pane](/ui/conversation-pane.md), not for a row excerpt.[^claude-rs][^codex-rs]
+
 [^capability-rs]: src/model/capability.rs
 [^readme]: README
+[^claude-rs]: src/providers/claude.rs
+[^codex-rs]: src/providers/codex.rs

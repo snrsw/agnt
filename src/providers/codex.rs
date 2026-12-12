@@ -65,6 +65,11 @@ pub const BINARY: &str = "codex";
 pub const APP_SERVER_REASON: &str =
     "needs the Codex App Server protocol; record V4/V6 in docs/p0-validation.md first";
 
+/// Why `preview` is unsupported: the rollout transcript is read for the
+/// conversation pane (`conversation`), and no row excerpt is taken from it.
+pub const PREVIEW_REASON: &str =
+    "no row excerpt is taken; the transcript is read for the conversation pane only";
+
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const DELETE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -344,9 +349,7 @@ impl Adapter for CodexAdapter {
         Capabilities {
             discover: Support::Supported,
             observe: Support::unsupported(APP_SERVER_REASON),
-            preview: Support::unsupported(
-                "the rollout reader only reads the session_meta line; transcript reading is P2",
-            ),
+            preview: Support::unsupported(PREVIEW_REASON),
             start: Support::Supported,
             attach: Support::unsupported(APP_SERVER_REASON),
             resume: Support::Supported,
@@ -402,10 +405,7 @@ impl Adapter for CodexAdapter {
     }
 
     async fn preview(&self, _key: &SessionKey, _max_chars: usize) -> Result<Option<String>, AdapterError> {
-        Err(self.unsupported(
-            Operation::Preview,
-            "the rollout reader only reads the session_meta line; transcript reading is P2",
-        ))
+        Err(self.unsupported(Operation::Preview, PREVIEW_REASON))
     }
 
     /// Codex only starts interactively, so the terminal is handed to it and

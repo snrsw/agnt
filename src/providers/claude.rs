@@ -32,16 +32,15 @@ use crate::transcript::{self, Turn};
 
 pub const BINARY: &str = "claude";
 
-/// Why `preview` is unsupported even though `claude logs <id>` exists.
+/// Why `preview` is unsupported.
 ///
-/// `logs` prints the session's recent *terminal screen*, not its conversation.
-/// After the escape sequences are stripped, the tail of that screen is the
-/// status bar and spinner, so the excerpt reads as UI chrome rather than as
-/// what the session is doing. Returning that would be an unsupported operation
-/// dressed up as a working one. A real preview needs a transcript source; see
-/// docs/p0-validation.md.
+/// `claude logs <id>` prints the session's recent *terminal screen*, not its
+/// conversation: after the escape sequences are stripped, its tail is the
+/// status bar and spinner, so it cannot serve as an excerpt. The transcript
+/// does hold the conversation, but agnt reads it only for the conversation
+/// pane (`conversation`); no row excerpt is taken from it.
 pub const PREVIEW_REASON: &str =
-    "`claude logs` returns the terminal screen, not conversation content; a transcript source is needed";
+    "no row excerpt is taken; the transcript is read for the conversation pane only";
 
 /// Tools whose permission prompt is also a question: allowing one needs the
 /// user's reply (`updatedInput`) along with it, which a `PermissionRequest`

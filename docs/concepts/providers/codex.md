@@ -24,7 +24,7 @@ Codex has no scriptable session listing, so **agnt reads `~/.codex/sessions` rea
 | start | Hand the terminal to `codex` with the prompt and directory; the new session is discovered afterwards |
 | resume | Hand the terminal to `codex resume <id>` |
 | delete | `codex delete --force <id>`, after agnt's own confirmation |
-| observe, attach, stop | Unsupported |
+| observe, preview, attach, stop | Unsupported |
 
 `--force` only skips Codex's interactive prompt, which has no terminal to appear on; agnt has already asked the user.
 
