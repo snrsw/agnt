@@ -30,3 +30,10 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sync", "time", "net", "io-util"] }
 unicode-width = "0.2"
 pulldown-cmark = { version = "0.13.6", default-features = false }
+
+[dev-dependencies]
+# The Codex daemon speaks WebSocket through tokio-tungstenite. The fake
+# daemon in the tests uses the same library, so agnt's own small client is
+# checked against an independent implementation rather than against itself.
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }

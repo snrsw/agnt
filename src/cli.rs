@@ -64,7 +64,7 @@ pub enum Command {
     Hide { id: String },
     /// Show a hidden session again
     Restore { id: String },
-    /// Stop a running session
+    /// Stop a running session (Codex: interrupt its current turn; the session stays open)
     Stop { id: String },
     /// Permanently delete a session through the provider's CLI
     Delete {
@@ -177,6 +177,14 @@ async fn run_command(paths: Paths, cmd: Command) -> anyhow::Result<ExitCode> {
                 }
                 Ok(providers::StopResult::Requested { note }) => {
                     println!("stop requested (not yet confirmed): {key}: {note}");
+                    Ok(ExitCode::SUCCESS)
+                }
+                Ok(providers::StopResult::Interrupted { note }) => {
+                    println!("current turn interrupted: {key}: {note}");
+                    Ok(ExitCode::SUCCESS)
+                }
+                Ok(providers::StopResult::NothingRunning { note }) => {
+                    println!("nothing to interrupt: {key}: {note}");
                     Ok(ExitCode::SUCCESS)
                 }
                 Err(e) => unsupported_or_fail(e),
@@ -527,6 +535,9 @@ async fn doctor(paths: &Paths) -> anyhow::Result<ExitCode> {
         for op in Operation::ALL {
             match caps.get(op) {
                 crate::model::Support::Supported => println!("  {:<9} supported", op.as_str()),
+                crate::model::Support::SupportedAs { note } => {
+                    println!("  {:<9} supported ({note})", op.as_str())
+                }
                 crate::model::Support::Unsupported { reason } => {
                     println!("  {:<9} unsupported: {reason}", op.as_str())
                 }
