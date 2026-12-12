@@ -29,7 +29,7 @@ The core and the TUI work only with the shared [Session](/model/session.md) mode
 | `conversation` | Recent turns for the [conversation pane](/ui/conversation-pane.md) |
 | `start` | Begin a new session; see [Start](/operations/start.md) |
 | `attach`, `resume` | Return a command to hand the terminal to; see [Attach and resume](/operations/attach-and-resume.md) |
-| `stop` | End the execution; returns Confirmed, Requested, or Interrupted |
+| `stop` | End the execution; returns Confirmed, Requested, Interrupted, or NothingRunning |
 | `delete` | Remove the session through the provider's CLI; see [Hide and delete](/operations/hide-and-delete.md) |
 
 # Differences are typed, not hidden
@@ -37,7 +37,7 @@ The core and the TUI work only with the shared [Session](/model/session.md) mode
 Where the tools differ, the return type says so instead of pretending they are alike.[^providers-mod]
 
 * `start` returns either a started session with its identity (Claude) or a terminal hand-off after which the new session is discovered (Codex). Inventing an identity for a session that does not exist yet would be wrong.
-* `stop` returns `Confirmed` when the provider confirms the end, `Requested` when the end must be observed later, or `Interrupted` when only the current turn was stopped and the session stays open (Codex).
+* `stop` returns `Confirmed` when the provider confirms the end, `Requested` when the end must be observed later, `Interrupted` when only the current turn was stopped and the session stays open (Codex), or `NothingRunning` when there was nothing to stop.
 * A hand-off is an argument array plus a working directory and a note, never a shell string.
 
 [^providers-mod]: src/providers/mod.rs

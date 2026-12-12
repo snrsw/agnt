@@ -22,7 +22,7 @@ sources:
 
 # Rule
 
-Each [adapter](/providers/adapter.md) reports, for each of eight operations, either `Supported` or `Unsupported { reason }`.[^capability-rs] **An unsupported operation fails with its reason; it is never reported as success.**
+Each [adapter](/providers/adapter.md) reports, for each of eight operations, `Supported`, `SupportedAs { note }`, or `Unsupported { reason }`.[^capability-rs] `SupportedAs` is supported, with a note saying what the operation means for that provider when that is narrower than its name. **An unsupported operation fails with its reason; it is never reported as success.**
 
 Operations: discover, observe, preview, start, attach, resume, stop, delete.
 
@@ -31,6 +31,7 @@ Operations: discover, observe, preview, start, attach, resume, stop, delete.
 * `agnt doctor` lists every operation per provider with the reason it does not work, such as a missing CLI.[^readme]
 * The TUI shows the reason when the user tries an unsupported action.
 * When a CLI is missing entirely, every operation is unsupported with the same reason.
+* `agnt doctor` prints a `SupportedAs` note next to "supported", for example `stop      supported (interrupts the current turn; the session stays open)` for Codex.
 
 # Current support
 

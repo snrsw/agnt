@@ -44,12 +44,13 @@ Enter on an empty [prompt](/ui/prompt.md) picks the operation from the [runtime 
 
 agnt does not draw the agent's screen itself. It hands the whole terminal to the official CLI:[^terminal-rs]
 
-1. Leave the alternate screen and raw mode.
-2. Pause agnt's keyboard reader so it does not steal the child's keystrokes.
-3. Run the CLI's command as an argument array in the session's directory.
-4. When the CLI exits, take the terminal back and redraw the list.
+1. Ask the provider for the command off the event loop, so the list keeps drawing while it checks (Claude's listing, the Codex daemon). One attach or resume is prepared at a time; the hand-off starts when the answer arrives, and a refusal is shown as a message instead.[^app-rs]
+2. Leave the alternate screen and raw mode.
+3. Pause agnt's keyboard reader so it does not steal the child's keystrokes.
+4. Run the CLI's command as an argument array in the session's directory.
+5. When the CLI exits, take the terminal back and redraw the list.
 
-The note on how to come back is printed on the normal screen in step 1, because the list is no longer drawn after that.[^terminal-rs]
+The note on how to come back is printed on the normal screen in step 2, because the list is no longer drawn after that.[^terminal-rs]
 
 **Resume runs in the directory the session was recorded in, not where agnt was started.** [Claude Code](/providers/claude-code.md) files a conversation under its project directory, and the resumed agent's tools act in whatever directory it runs in. When agnt does not know the directory, resume runs where agnt does, as before. When the directory no longer exists, agnt says so and keeps the terminal.[^app-rs][^terminal-rs]
 

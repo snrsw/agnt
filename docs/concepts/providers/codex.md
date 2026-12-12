@@ -41,7 +41,7 @@ Running state comes from somewhere else: the **Codex daemon**. Interactive `code
 
 # Reaching the daemon
 
-The daemon listens on `$CODEX_HOME/app-server-control/app-server-control.sock`. On that socket it speaks WebSocket: an HTTP upgrade, then one JSON-RPC message per text frame, with no `"jsonrpc"` field.[^codex-transport] agnt opens one connection per call, sends `initialize` with `experimentalApi: false`, and uses only stable-tier methods.[^codex-app-rs]
+The daemon listens on `$CODEX_HOME/app-server-control/app-server-control.sock`. On that socket it speaks WebSocket: an HTTP upgrade, then one JSON-RPC message per text frame, with no `"jsonrpc"` field.[^codex-transport] agnt opens one connection per call, checks the upgrade's `Sec-WebSocket-Accept` against a fresh random key, sends `initialize` with `experimentalApi: false`, and uses only stable-tier methods.[^codex-app-rs] **Each call has one 3-second deadline** covering connect, every request, and close, so a daemon that accepts but stalls costs the call at most that.
 
 * **agnt never starts, stops, or restarts the daemon.** The daemon starts lazily and is often absent. A missing socket, or one nobody answers, means "no daemon": rows stay Unknown, and attach and stop say why they cannot act.
 * A daemon whose `initialize` reports a different Codex home is treated as no daemon, so another home's threads are never shown.
@@ -75,8 +75,9 @@ Enter on a Codex permission request does not attach: Codex shows the request aga
 
 Codex has no stable method to close a thread. **For Codex, stop interrupts the turn in progress and the session stays open** for the next one. agnt finds the turn with `thread/turns/list` (newest first), then sends `turn/interrupt` with the thread and turn ids.[^codex-app-rs]
 
-* No turn running: nothing is interrupted, and agnt says so.
-* The daemon answers only once the turn has ended. When that takes longer than agnt waits, stop reports the interrupt as requested.
+* No turn running: nothing is interrupted, and stop says "nothing to interrupt" (`NothingRunning`).
+* The daemon answers only once the turn has ended. When that takes longer than the call's deadline, stop reports the interrupt as requested.
+* `agnt doctor` and `agnt stop --help` say that for Codex, stop interrupts the current turn and the session stays open.
 * Thread not loaded, or no daemon: stop refuses with the reason.
 
 Delete does not interrupt first and does not depend on the daemon; it calls `codex delete` either way.
