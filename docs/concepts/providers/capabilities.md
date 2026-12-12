@@ -28,7 +28,7 @@ Operations: discover, observe, preview, start, attach, resume, stop, delete.
 
 # Where the reasons show
 
-* `agnt doctor` lists every operation per provider with the reason it does not work, such as a missing CLI or a protocol not yet validated.[^readme]
+* `agnt doctor` lists every operation per provider with the reason it does not work, such as a missing CLI.[^readme]
 * The TUI shows the reason when the user tries an unsupported action.
 * When a CLI is missing entirely, every operation is unsupported with the same reason.
 
@@ -37,13 +37,15 @@ Operations: discover, observe, preview, start, attach, resume, stop, delete.
 | Operation | [Claude Code](/providers/claude-code.md) | [Codex](/providers/codex.md) |
 |---|---|---|
 | discover | Supported | Supported |
-| observe | Supported | Unsupported |
+| observe | Supported | Supported, through the Codex daemon |
 | preview | Unsupported | Unsupported |
 | start | Supported | Supported |
-| attach | Supported | Unsupported |
+| attach | Supported | Supported, while the Codex daemon has the thread loaded |
 | resume | Supported | Supported |
-| stop | Supported | Unsupported |
+| stop | Supported | Supported: interrupts the current turn only |
 | delete | Supported | Supported |
+
+Codex's observe, attach, and stop go through its daemon, which starts lazily and comes and goes. They are reported supported whenever `codex` is installed rather than probed once at startup, where the answer would go stale. Each call says what it found: with no daemon, rows stay Unknown and attach and stop fail with the reason.[^codex-rs] For Codex, **stop interrupts the turn in progress and does not end the session** ([Codex](/providers/codex.md)).
 
 Neither provider supports `preview`, the short excerpt on a row. `claude logs` returns the terminal screen rather than the conversation, and the transcripts both tools write are read only for the [conversation pane](/ui/conversation-pane.md), not for a row excerpt.[^claude-rs][^codex-rs]
 

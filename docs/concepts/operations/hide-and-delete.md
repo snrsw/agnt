@@ -22,7 +22,7 @@ sources:
 |---|---|---|
 | Gesture | `agnt hide` | `Delete` (or `Backspace`) on an empty prompt, then Enter; or `agnt delete` |
 | Touches | agnt's `metadata.json` only | The provider's data |
-| Running session | Keeps running, hidden | Stopped first, then deleted |
+| Running session | Keeps running, hidden | Claude: stopped first, then deleted. Codex: deleted without being interrupted |
 | Undo | `agnt restore`; `Ctrl+O` shows hidden rows | None |
 
 # Hide
@@ -36,7 +36,7 @@ Hiding stores a `hidden_at` marker on the session's metadata. **The marker keeps
 Delete runs the provider's own CLI after agnt asks for confirmation.[^decisions] In the list, the dialog takes Enter, and any typing closes it (see [Prompt](/ui/prompt.md)). `agnt delete` takes only `y` or `yes`; an empty answer or end of input cancels, and with no terminal on stdin it refuses (exit code 3) unless `--yes` is given.[^cli-rs]
 
 * [Claude Code](/providers/claude-code.md): `claude stop` if the session is active, then `claude rm`.
-* [Codex](/providers/codex.md): `codex delete`.
+* [Codex](/providers/codex.md): `codex delete`, with nothing stopped first. Codex's stop only interrupts a turn, and delete does not depend on the Codex daemon.
 
 **agnt never passes flags that override the provider's own refusals.** For example, Claude refuses to remove a worktree with unpushed commits; agnt shows Claude's message and stops. agnt forgets its own record of the session only after the provider confirms the delete.
 

@@ -59,7 +59,7 @@ Enter on a row that asks opens the request: the command line by line, then every
 |---|---|
 | `y` | Allow, only when the whole request is on screen |
 | `n` | Deny. The session is told the user denied it from agnt |
-| Enter | Answer in the session. A session whose provider can [attach](/operations/attach-and-resume.md) (Claude) is attached, where its own dialog appears; any other (Codex) runs only in its own terminal, so its dialog appears there and the list says so |
+| Enter | Answer in the session. A Claude session is [attached](/operations/attach-and-resume.md), where its own dialog appears. A Codex session shows the request again only to the client that owns the turn, so its dialog appears in its own terminal and the list says so, even when agnt could attach to it ([Codex](/providers/codex.md)) |
 | Esc | Back to the list; the request keeps waiting for 30 s more, and the footer says so |
 
 **Allowing has its own key rather than Enter**, unlike every other dialog: Enter is what opened it, and a held or doubled Enter must never run a command. A second Enter gives this request back and attaches, which is what Enter on the row did before. `y` and `n` do nothing for 0.3 s after the dialog opens, so keys typed for something else cannot answer it. `y` on a request that did not fit says so in the footer.[^app-rs]

@@ -15,6 +15,9 @@ sources:
   - id: claude-rs
     resource: https://github.com/snrsw/agnt/blob/main/src/providers/claude.rs
     title: src/providers/claude.rs
+  - id: codex-rs
+    resource: https://github.com/snrsw/agnt/blob/main/src/providers/codex.rs
+    title: src/providers/codex.rs
   - id: adr-0001
     resource: https://github.com/snrsw/agnt/blob/main/docs/adr/0001-architecture.md
     title: "ADR-0001, D4"
@@ -61,9 +64,14 @@ The terminal is restored even when the child fails to start or agnt panics.
 | Ctrl+Z (detach) | The agnt list |
 | Left arrow or `/exit` | Claude's agent view; quitting it returns to the list |
 
-The session keeps running either way. [Codex](/providers/codex.md) supports resume only.
+The session keeps running either way.
+
+# Attaching to a Codex session
+
+[Codex](/providers/codex.md) attaches through `codex resume <id>`, which rejoins a thread the Codex daemon is running instead of running it again. agnt hands over only after the daemon confirms it has the thread loaded. Otherwise attach refuses with the reason and does not fall back to resume, since the conversation might be running in a `--no-daemon` terminal and would run twice.[^codex-rs] A Codex row the daemon reports live opens with attach on Enter, like any live row.
 
 [^app-rs]: src/app.rs
 [^terminal-rs]: src/terminal.rs
 [^claude-rs]: src/providers/claude.rs
 [^adr-0001]: ADR-0001, D4
+[^codex-rs]: src/providers/codex.rs

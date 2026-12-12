@@ -24,12 +24,12 @@ The core and the TUI work only with the shared [Session](/model/session.md) mode
 |---|---|
 | `capabilities` | Which operations work on this machine, and why not; see [Capabilities](/providers/capabilities.md) |
 | `discover` | List sessions, with a note on what the listing covers |
-| `observe` | Refresh [runtime state](/model/runtime-state.md) for given keys. The list does not call it, because `discover` already returns each session's state; supporting it is what puts a provider on the list's refresh timer ([Views](/ui/views.md)) |
+| `observe` | Refresh [runtime state](/model/runtime-state.md) for given keys; a key left out has no state the provider can assert. A full refresh does not call it, because `discover` already returns each session's state. Supporting it puts a provider on the list's refresh timer ([Views](/ui/views.md)), which re-runs `discover` unless the adapter asks to be polled with `observe` (Codex, whose discovery rereads history files) |
 | `preview` | A short excerpt for the row |
 | `conversation` | Recent turns for the [conversation pane](/ui/conversation-pane.md) |
 | `start` | Begin a new session; see [Start](/operations/start.md) |
 | `attach`, `resume` | Return a command to hand the terminal to; see [Attach and resume](/operations/attach-and-resume.md) |
-| `stop` | End the execution; returns Confirmed or Requested |
+| `stop` | End the execution; returns Confirmed, Requested, or Interrupted |
 | `delete` | Remove the session through the provider's CLI; see [Hide and delete](/operations/hide-and-delete.md) |
 
 # Differences are typed, not hidden
@@ -37,7 +37,7 @@ The core and the TUI work only with the shared [Session](/model/session.md) mode
 Where the tools differ, the return type says so instead of pretending they are alike.[^providers-mod]
 
 * `start` returns either a started session with its identity (Claude) or a terminal hand-off after which the new session is discovered (Codex). Inventing an identity for a session that does not exist yet would be wrong.
-* `stop` returns `Confirmed` when the provider confirms the end, or `Requested` when the end must be observed later.
+* `stop` returns `Confirmed` when the provider confirms the end, `Requested` when the end must be observed later, or `Interrupted` when only the current turn was stopped and the session stays open (Codex).
 * A hand-off is an argument array plus a working directory and a note, never a shell string.
 
 [^providers-mod]: src/providers/mod.rs

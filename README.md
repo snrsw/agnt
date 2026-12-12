@@ -4,7 +4,7 @@
 
 Each row shows the session's task, runtime state, classification, working directory, and linked PR or issue. Type a task to start a new session from the same screen.
 
-Status: **early, but it runs against the real CLIs.** Claude sessions can be listed, started, attached, resumed, and stopped. Codex sessions can be listed, started, and resumed; attaching to a running Codex session is not supported yet.
+Status: **early, but it runs against the real CLIs.** Claude sessions can be listed, started, attached, resumed, and stopped. Codex sessions can be listed, started, resumed, and deleted; while the local Codex daemon runs a session, agnt also shows its state, attaches to it, and can interrupt its current turn.
 
 ## Build and run
 
@@ -110,11 +110,11 @@ Stopped sessions and saved history are folded away by default (`Ctrl+O` shows th
 | Area | State |
 | --- | --- |
 | Claude | Discover, observe, start, attach, resume, stop, delete |
-| Codex | Discover, start, resume, delete; attach, observe, and stop need the Codex App Server |
+| Codex | Discover, start, resume, delete. Observe, attach, and stop through the Codex daemon (experimental App Server) for sessions it hosts; stop interrupts the current turn only. `--no-daemon` sessions stay Unknown |
 | Git | Branch and uncommitted work of each live session's directory |
 | GitHub | `gh` detection only |
 
-Claude support uses the official CLI (`claude agents --json`, `claude attach`, `--resume`, `--bg`). Codex has no scriptable listing, so agnt reads `~/.codex/sessions` read-only; Codex rows show state Unknown. `agnt doctor` lists each unsupported operation and the reason.
+Claude support uses the official CLI (`claude agents --json`, `claude attach`, `--resume`, `--bg`). Codex has no scriptable listing, so agnt reads `~/.codex/sessions` read-only, and asks the Codex daemon (`~/.codex/app-server-control/app-server-control.sock`, never started by agnt) which of those sessions are running. Without a daemon, Codex rows show state Unknown. `agnt doctor` lists each unsupported operation and the reason.
 
 Architecture decisions are in [docs/adr/0001-architecture.md](docs/adr/0001-architecture.md). The concepts behind agnt (sessions, the two kinds of state, providers, hide versus delete) are explained in [docs/concepts](docs/concepts/index.md), an [OKF](https://github.com/GoogleCloudPlatform/knowledge-catalog) bundle.
 
