@@ -44,7 +44,7 @@ Enter on an empty [prompt](/ui/prompt.md) picks the operation from the [runtime 
 
 agnt does not draw the agent's screen itself. It hands the whole terminal to the official CLI:[^terminal-rs]
 
-1. Ask the provider for the command off the event loop, so the list keeps drawing while it checks (Claude's listing, the Codex daemon). One attach or resume is prepared at a time; the hand-off starts when the answer arrives, and a refusal is shown as a message instead.[^app-rs]
+1. Ask the provider for the command off the event loop, so the list keeps drawing while it checks (Claude's listing, the Codex daemon). One attach or resume is prepared at a time; the hand-off starts when the answer arrives, and a refusal is shown as a message instead. **An open is dropped if the user moved on meanwhile**: pressed Esc, opened a dialog, deleted the row, or started a session that took the terminal. The footer then says "not opened" and why, since the provider's answer is a check made earlier and acting on it later could, for Codex, run a thread twice.[^app-rs]
 2. Leave the alternate screen and raw mode.
 3. Pause agnt's keyboard reader so it does not steal the child's keystrokes.
 4. Run the CLI's command as an argument array in the session's directory.

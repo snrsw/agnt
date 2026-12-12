@@ -65,6 +65,8 @@ pub enum AppEvent {
     /// loop so the list keeps drawing while the provider is asked.
     Planned {
         key: SessionKey,
+        /// The token `begin_opening` gave this open.
+        token: u64,
         result: Result<AttachPlan, AdapterError>,
     },
     /// The embedded shell wrote to its screen. Carries nothing: the screen
@@ -287,13 +289,25 @@ pub enum Effect {
     /// only start interactively.
     RunPlan(Box<AttachPlan>),
     /// Give the terminal to an attach or resume plan the provider returned,
-    /// then refresh.
-    HandOver(Box<AttachPlan>),
+    /// then refresh, if the open `token` names is still wanted then.
+    HandOver {
+        token: u64,
+        key: SessionKey,
+        plan: Box<AttachPlan>,
+    },
     /// Read these directories of live sessions with git.
     ReadWorkspaces(Vec<PathBuf>),
     /// Tell the terminal that sessions have started waiting on the user.
     Notify(String),
     Quit,
+}
+
+/// An attach or resume being prepared: which session, and the token its
+/// plan must come back with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Opening {
+    pub token: u64,
+    pub key: SessionKey,
 }
 
 /// A group heading. The tallies let the repository view say what is inside a
@@ -417,8 +431,13 @@ pub struct App {
     pub list_hits: std::cell::RefCell<Vec<RowHit>>,
     /// Why the shell could not be started, if it could not.
     pub notice: Option<String>,
-    /// The session an attach or resume is being prepared for.
-    opening: Option<SessionKey>,
+    /// The attach or resume being prepared off the event loop, if any.
+    opening: Option<Opening>,
+    /// The last token handed out, so each open is told apart.
+    open_tokens: u64,
+    /// "opening …" or why an open was dropped, shown in the footer over
+    /// `notice` without replacing it.
+    opening_note: Option<String>,
     /// When the last key of a run of Backspace / Delete presses that began by
     /// erasing prompt text landed. Holding the key down repeats it, and the
     /// repeats must not spill over into deleting the selected session once
@@ -507,6 +526,8 @@ impl App {
             list_hits: Default::default(),
             notice: None,
             opening: None,
+            open_tokens: 0,
+            opening_note: None,
             erase_run: None,
             workspaces: Workspaces::default(),
             approvals: Vec::new(),
@@ -918,6 +939,9 @@ impl App {
     pub fn apply_deleted(&mut self, key: SessionKey, result: Result<(), AdapterError>) {
         match result {
             Ok(()) => {
+                if self.opening.as_ref().is_some_and(|o| o.key == key) {
+                    self.cancel_opening("the session was deleted");
+                }
                 // Keep the user's place in the list: the next row takes the
                 // deleted one's place, or the previous one at the end.
                 if self.selected.as_ref() == Some(&key) {
@@ -1476,6 +1500,10 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        // A dropped open's note lasts until the next key.
+        if self.opening.is_none() {
+            self.opening_note = None;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
             return self.interrupt();
@@ -1769,7 +1797,10 @@ impl App {
             KeyCode::Char('e') if ctrl => self.draft.end(),
             KeyCode::Char('u') if ctrl => self.draft.clear(),
             KeyCode::Char('w') if ctrl => self.draft.delete_word(),
-            KeyCode::Esc => self.draft.clear(),
+            KeyCode::Esc => {
+                self.draft.clear();
+                self.cancel_opening("cancelled");
+            }
 
             // Actions.
             KeyCode::Char('t') if ctrl => {
@@ -1843,16 +1874,75 @@ impl App {
         }]
     }
 
-    /// Claim the one attach-or-resume slot for `key`. False, with a note,
-    /// while another is being prepared.
-    pub fn begin_opening(&mut self, key: &SessionKey) -> bool {
+    /// Claim the one attach-or-resume slot for `key`: the token its plan
+    /// must come back with. `None`, with a note, while another is being
+    /// prepared.
+    pub fn begin_opening(&mut self, key: &SessionKey) -> Option<u64> {
         if let Some(other) = &self.opening {
-            self.notice = Some(format!("still opening {}", other.qualified()));
-            return false;
+            self.opening_note = Some(format!("still opening {}", other.key.qualified()));
+            return None;
         }
-        self.opening = Some(key.clone());
-        self.notice = Some(format!("opening {}", key.qualified()));
-        true
+        self.open_tokens += 1;
+        let token = self.open_tokens;
+        self.opening = Some(Opening {
+            token,
+            key: key.clone(),
+        });
+        self.opening_note = Some(format!("opening {}", key.qualified()));
+        Some(token)
+    }
+
+    /// Give up the open being prepared, saying why in the footer. Its plan
+    /// is dropped when it arrives.
+    pub fn cancel_opening(&mut self, why: &str) {
+        if self.opening.take().is_some() {
+            self.opening_note = Some(format!("not opened: {why}"));
+        }
+    }
+
+    /// Why a plan with `token` for `key` is no longer wanted, if it is not:
+    /// the user moved on, a dialog is open, or the row is gone. A plan is
+    /// a check made earlier, so handing over after any of these would act
+    /// on what nobody asked for now.
+    fn stale_plan(&self, token: u64, key: &SessionKey) -> Option<&'static str> {
+        if self
+            .opening
+            .as_ref()
+            .is_none_or(|o| o.token != token || &o.key != key)
+        {
+            Some("you moved on")
+        } else if self.mode != Mode::Normal {
+            Some("a dialog is open")
+        } else if !self.sessions.contains_key(key) {
+            Some("the session is gone")
+        } else {
+            None
+        }
+    }
+
+    /// Right before the hand-off: true when the plan is still the one
+    /// wanted, which ends the open. Otherwise the plan is dropped, and the
+    /// open ends too if it was this one.
+    pub fn claim_hand_over(&mut self, token: u64, key: &SessionKey) -> bool {
+        match self.stale_plan(token, key) {
+            None => {
+                self.opening = None;
+                self.opening_note = None;
+                true
+            }
+            Some(why) => {
+                if self.opening.as_ref().is_some_and(|o| o.token == token) {
+                    self.cancel_opening(why);
+                }
+                false
+            }
+        }
+    }
+
+    /// What the footer shows: an open in progress or dropped, else the
+    /// standing notice.
+    pub fn footer_notice(&self) -> Option<&str> {
+        self.opening_note.as_deref().or(self.notice.as_deref())
     }
 
     /// Apply an event and return any work it asks the event loop to do.
@@ -1866,17 +1956,36 @@ impl App {
         {
             let plan = plan.clone();
             self.mode = Mode::Normal;
+            // The new session takes the terminal: an open asked for before
+            // it must not follow it once it exits.
+            self.cancel_opening("a new session took the terminal");
             return vec![Effect::RunPlan(Box::new(plan))];
         }
-        if let AppEvent::Planned { key, result } = event {
-            if self.opening.as_ref() == Some(&key) {
-                self.opening = None;
-                self.notice = None;
-            }
+        if let AppEvent::Planned { key, token, result } = event {
             return match result {
-                Ok(plan) => vec![Effect::HandOver(Box::new(plan))],
+                Ok(plan) if self.stale_plan(token, &key).is_none() => {
+                    vec![Effect::HandOver {
+                        token,
+                        key,
+                        plan: Box::new(plan),
+                    }]
+                }
+                Ok(_) => {
+                    self.claim_hand_over(token, &key);
+                    Vec::new()
+                }
                 Err(e) => {
-                    self.mode = Mode::Message(e.to_string());
+                    match self.stale_plan(token, &key) {
+                        None => {
+                            self.opening = None;
+                            self.opening_note = None;
+                            self.mode = Mode::Message(e.to_string());
+                        }
+                        Some(_) if self.opening.as_ref().is_some_and(|o| o.token == token) => {
+                            self.cancel_opening(&e.to_string());
+                        }
+                        Some(_) => {}
+                    }
                     Vec::new()
                 }
             };
@@ -2387,9 +2496,9 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
                     }
                     // One at a time: a second Enter while the first is
                     // still being checked must not open the session twice.
-                    if !app.begin_opening(&key) {
+                    let Some(token) = app.begin_opening(&key) else {
                         continue;
-                    }
+                    };
                     app.forget_waiting(&key);
                     // Off the loop: attach may ask the provider first (Claude's
                     // listing, the Codex daemon), and the list keeps drawing
@@ -2401,10 +2510,16 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
                         } else {
                             a.resume(&key, &cwd).await
                         };
-                        AppEvent::Planned { key, result }
+                        AppEvent::Planned { key, token, result }
                     });
                 }
-                Effect::HandOver(plan) => {
+                Effect::HandOver { token, key, plan } => {
+                    // Checked again here, not only when the plan arrived: an
+                    // effect before this one in the same batch may have
+                    // taken the terminal or opened a dialog.
+                    if !app.claim_hand_over(token, &key) {
+                        continue;
+                    }
                     if !plan.note.is_empty() {
                         app.mode = Mode::Message(plan.note.clone());
                     }
@@ -2429,6 +2544,7 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
                     });
                 }
                 Effect::RunPlan(plan) => {
+                    app.cancel_opening("a new session took the terminal");
                     app.mode = Mode::Message(plan.note.clone());
                     let status = hand_over(&mut app, &mut guard, &gate, &plan, &approvals_open).await;
                     app.mode = match status {
@@ -2569,32 +2685,65 @@ mod tests {
         assert_eq!(app.sessions.len(), 2);
     }
 
+    fn plan_for(id: &str) -> AttachPlan {
+        AttachPlan {
+            program: "/usr/bin/codex".into(),
+            args: vec!["resume".into(), id.into()],
+            cwd: None,
+            note: "rejoining".into(),
+        }
+    }
+
+    /// An app with Codex row "a" and an open of it begun, as Enter does.
+    fn opening_a(dir: &tempfile::TempDir) -> (App, SessionKey, u64) {
+        let mut app = app_with(dir, vec![session(Provider::Codex, "a", RuntimeState::Idle)]);
+        let k = SessionKey::new(Provider::Codex, "a");
+        let token = app.begin_opening(&k).unwrap();
+        (app, k, token)
+    }
+
+    fn planned(k: &SessionKey, token: u64) -> AppEvent {
+        AppEvent::Planned {
+            key: k.clone(),
+            token,
+            result: Ok(plan_for(&k.native_session_id)),
+        }
+    }
+
+    /// Whether the effects hand the terminal over, as the event loop would
+    /// decide right before doing it.
+    fn hands_over(app: &mut App, effects: &[Effect]) -> bool {
+        effects.iter().any(|e| match e {
+            Effect::HandOver { token, key, .. } => app.claim_hand_over(*token, key),
+            _ => false,
+        })
+    }
+
     /// Attach and resume are asked off the event loop: the plan arrives as
     /// an event and only then becomes a hand-off, so a slow provider check
     /// never freezes the list. One is prepared at a time.
     #[test]
     fn a_plan_arrives_as_an_event_and_becomes_the_hand_off() {
         let dir = tempfile::tempdir().unwrap();
-        let mut app = app_with(&dir, vec![session(Provider::Codex, "a", RuntimeState::Idle)]);
-        let k = SessionKey::new(Provider::Codex, "a");
-        assert!(app.begin_opening(&k));
-        assert!(!app.begin_opening(&k), "a second Enter does not open it twice");
+        let (mut app, k, token) = opening_a(&dir);
+        assert!(
+            app.begin_opening(&k).is_none(),
+            "a second Enter does not open it twice"
+        );
 
-        let plan = AttachPlan {
-            program: "/usr/bin/codex".into(),
-            args: vec!["resume".into(), "a".into()],
-            cwd: None,
-            note: "rejoining".into(),
-        };
-        let effects = app.absorb(AppEvent::Planned {
-            key: k.clone(),
-            result: Ok(plan.clone()),
-        });
-        assert!(matches!(effects.as_slice(), [Effect::HandOver(p)] if **p == plan));
-        assert!(app.begin_opening(&k), "the slot is free again");
+        let effects = app.absorb(planned(&k, token));
+        assert!(matches!(effects.as_slice(), [Effect::HandOver { plan, .. }] if **plan == plan_for("a")));
+        assert!(hands_over(&mut app, &effects));
+        assert!(app.begin_opening(&k).is_some(), "the slot is free again");
+    }
 
+    #[test]
+    fn a_refused_plan_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, k, token) = opening_a(&dir);
         let effects = app.absorb(AppEvent::Planned {
             key: k,
+            token,
             result: Err(AdapterError::Timeout {
                 command: "codex daemon connect".into(),
                 timeout_ms: 3000,
@@ -2602,6 +2751,89 @@ mod tests {
         });
         assert!(effects.is_empty());
         assert!(matches!(&app.mode, Mode::Message(m) if m.contains("timed out")));
+    }
+
+    fn interactive_start() -> AppEvent {
+        AppEvent::Started {
+            provider: Provider::Codex,
+            cwd: "/tmp".into(),
+            result: Ok(StartOutcome::Interactive(plan_for("new"))),
+        }
+    }
+
+    /// A plan is a check made earlier. Once a new session has had the
+    /// terminal, handing over to the old plan on its exit would act on what
+    /// nobody asked for, possibly running a thread twice.
+    #[test]
+    fn a_plan_arriving_after_a_new_session_took_the_terminal_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, k, token) = opening_a(&dir);
+        assert!(matches!(
+            app.absorb(interactive_start()).as_slice(),
+            [Effect::RunPlan(_)]
+        ));
+        let effects = app.absorb(planned(&k, token));
+        assert!(!hands_over(&mut app, &effects));
+        assert!(app.footer_notice().unwrap().starts_with("not opened"));
+    }
+
+    /// Both in one batch, the plan first: the hand-off is checked again when
+    /// it runs, after the new session had the terminal.
+    #[test]
+    fn a_plan_batched_before_a_new_session_is_dropped_when_its_turn_comes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, k, token) = opening_a(&dir);
+        let mut effects = app.absorb(planned(&k, token));
+        effects.extend(app.absorb(interactive_start()));
+        assert!(!hands_over(&mut app, &effects));
+    }
+
+    #[test]
+    fn a_plan_arriving_while_a_dialog_is_open_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, k, token) = opening_a(&dir);
+        app.mode = Mode::DeleteDialog {
+            key: k.clone(),
+            live: true,
+        };
+        let effects = app.absorb(planned(&k, token));
+        assert!(!hands_over(&mut app, &effects));
+        assert!(matches!(app.mode, Mode::DeleteDialog { .. }), "the dialog stays");
+    }
+
+    #[test]
+    fn a_plan_arriving_after_esc_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, k, token) = opening_a(&dir);
+        app.handle_key(code(KeyCode::Esc));
+        let effects = app.absorb(planned(&k, token));
+        assert!(!hands_over(&mut app, &effects));
+    }
+
+    #[test]
+    fn a_plan_for_a_deleted_row_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, k, token) = opening_a(&dir);
+        app.apply_deleted(k.clone(), Ok(()));
+        let effects = app.absorb(planned(&k, token));
+        assert!(!hands_over(&mut app, &effects));
+    }
+
+    /// "opening …" shows over a standing footer warning without replacing it.
+    #[test]
+    fn opening_does_not_erase_the_standing_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session(Provider::Codex, "a", RuntimeState::Idle)]);
+        app.notice = Some("another agnt list is answering permission requests".into());
+        let k = SessionKey::new(Provider::Codex, "a");
+        let token = app.begin_opening(&k).unwrap();
+        assert!(app.footer_notice().unwrap().starts_with("opening"));
+        let effects = app.absorb(planned(&k, token));
+        assert!(hands_over(&mut app, &effects));
+        assert_eq!(
+            app.footer_notice(),
+            Some("another agnt list is answering permission requests")
+        );
     }
 
     #[test]

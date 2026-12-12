@@ -149,7 +149,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let status_h = 2
         + u16::from(app.metadata_error.is_some())
         + u16::from(app.has_provider_problem())
-        + u16::from(app.notice.is_some());
+        + u16::from(app.footer_notice().is_some());
 
     let [header, body, compose, status] = Layout::vertical([
         Constraint::Length(4),
@@ -985,7 +985,7 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         .unwrap_or_default();
     lines.push(Line::from(text::truncate_to_width(&detail, width)));
 
-    if let Some(notice) = &app.notice {
+    if let Some(notice) = app.footer_notice() {
         lines.push(Line::from(text::truncate_to_width(notice, width)));
     }
 
