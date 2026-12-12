@@ -66,7 +66,26 @@ pub async fn run_read_only(
     cwd: Option<&Path>,
     timeout: Duration,
 ) -> Result<Output, AdapterError> {
+    run_read_only_env(program, args, cwd, timeout, &[], &[]).await
+}
+
+/// `run_read_only` with the variables in `env` set and those in `remove`
+/// dropped too, for a program other than git that runs git itself (`gh`).
+pub async fn run_read_only_env(
+    program: &Path,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    env: &[(&str, &str)],
+    remove: &[&str],
+) -> Result<Output, AdapterError> {
     run_with(program, args, cwd, timeout, |cmd| {
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        for var in remove {
+            cmd.env_remove(var);
+        }
         if let Some(path) = std::env::var_os("PATH") {
             let absolute = std::env::split_paths(&path).filter(|d| d.is_absolute());
             if let Ok(joined) = std::env::join_paths(absolute) {
@@ -165,6 +184,24 @@ mod tests {
             AdapterError::CliFailed { stderr, .. } => assert_eq!(stderr, "bad"),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn read_only_env_sets_and_drops_variables() {
+        let sh = find_in_absolute_path("sh").unwrap();
+        // HOME is in any test's environment, so dropping it shows.
+        assert!(std::env::var_os("HOME").is_some());
+        let out = run_read_only_env(
+            &sh,
+            &["-c", "echo \"${HOME-unset} ${AGNT_TEST_SET-unset}\""],
+            None,
+            VERSION_TIMEOUT,
+            &[("AGNT_TEST_SET", "yes")],
+            &["HOME"],
+        )
+        .await
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "unset yes");
     }
 
     #[tokio::test]
