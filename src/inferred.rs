@@ -6,12 +6,14 @@
 //! lookups after a listing; this keeps the answers and decides which sessions
 //! are due. A session no longer live is forgotten.
 //!
-//! A suggestion is made only when exactly one pull request has the branch as
-//! its head; several are a reason to pick none. Once a session has one it
-//! keeps it, whatever branch the directory moves to later, so a checkout does
-//! not silently re-link it. A lookup that found nothing, or failed, is tried
-//! again for the same branch after `RETRY` at the soonest; `Ctrl+R` lets it
-//! try at once.
+//! `github::pr_for_branch` decides which pull request, if any, clearly
+//! belongs to a branch. A branch is asked about again every `RETRY` at the
+//! soonest (`Ctrl+R` lets it ask at once), and the answer replaces the guess:
+//! a new pull request on a reused branch name takes over, and no clear
+//! answer clears it. A failed lookup leaves the guess as it was. Once a
+//! session has a guess and its directory moves to another branch, the guess
+//! stays and nothing more is asked, so a checkout does not silently re-link
+//! the session.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -20,7 +22,7 @@ use std::time::{Duration, Instant};
 use crate::model::{Link, SessionKey};
 use crate::providers::AdapterError;
 
-/// The shortest wait before a branch that gave no link is looked up again.
+/// The shortest wait before a branch is looked up again.
 pub const RETRY: Duration = Duration::from_secs(10 * 60);
 
 /// Branches never looked up: a default branch is where many unrelated pull
@@ -52,9 +54,9 @@ pub struct InferredLinks {
 
 #[derive(Debug)]
 struct Entry {
-    /// The branch last looked up.
+    /// The branch last looked up, which `link` was found for.
     branch: String,
-    /// The one pull request found; kept for good once set.
+    /// The pull request the last clear answer named.
     link: Option<Link>,
     /// When the last lookup was offered; `None` looks up at the next chance.
     checked: Option<Instant>,
@@ -77,31 +79,33 @@ impl InferredLinks {
             let Some(branch) = branch.filter(|b| worth_looking_up(b)) else {
                 continue;
             };
-            if let Some(e) = self.sessions.get(&key)
-                && (e.link.is_some()
-                    || e.looking
-                    || (e.branch == branch && e.checked.is_some_and(|at| now < at + RETRY)))
+            let e = self.sessions.entry(key.clone()).or_insert_with(|| Entry {
+                branch: branch.clone(),
+                link: None,
+                checked: None,
+                looking: false,
+            });
+            let same = e.branch == branch;
+            // A guess made for another branch stays, and is not replaced.
+            if e.looking
+                || (e.link.is_some() && !same)
+                || (same && e.checked.is_some_and(|at| now < at + RETRY))
             {
                 continue;
             }
-            self.sessions.insert(
-                key.clone(),
-                Entry {
-                    branch: branch.clone(),
-                    link: None,
-                    checked: Some(now),
-                    looking: true,
-                },
-            );
+            e.branch = branch.clone();
+            e.checked = Some(now);
+            e.looking = true;
             due.push(Lookup { key, cwd, branch });
         }
         due
     }
 
-    /// Record what a lookup found. Exactly one pull request becomes the
-    /// session's link; none, several, or an error leave it without one. A
-    /// lookup for a session forgotten meanwhile is dropped.
-    pub fn apply(&mut self, key: &SessionKey, branch: &str, found: Result<Vec<Link>, AdapterError>) {
+    /// Record what a lookup found: the pull request it named becomes the
+    /// session's guess, and no clear answer clears it. An error leaves the
+    /// guess as it was, so being offline does not take it away. A lookup for
+    /// a session forgotten meanwhile is dropped.
+    pub fn apply(&mut self, key: &SessionKey, branch: &str, found: Result<Option<Link>, AdapterError>) {
         let Some(e) = self.sessions.get_mut(key) else {
             return;
         };
@@ -109,14 +113,13 @@ impl InferredLinks {
             return;
         }
         e.looking = false;
-        e.link = match found {
-            Ok(mut links) if links.len() == 1 => links.pop(),
-            _ => None,
-        };
+        if let Ok(link) = found {
+            e.link = link;
+        }
     }
 
-    /// Let every session without a link be looked up again at once: on
-    /// `Ctrl+R`. A link already found stays.
+    /// Let every branch be looked up again at once: on `Ctrl+R`. A guess
+    /// made for a branch the directory has since left still stays.
     pub fn expire(&mut self) {
         for e in self.sessions.values_mut() {
             e.checked = None;
@@ -184,19 +187,19 @@ mod tests {
     }
 
     #[test]
-    fn one_pull_request_is_the_link() {
+    fn the_answer_is_the_link() {
         let mut s = InferredLinks::default();
         s.due([live(Some("feat"))], true, Instant::now());
-        s.apply(&key(), "feat", Ok(vec![pr(12)]));
+        s.apply(&key(), "feat", Ok(Some(pr(12))));
         assert_eq!(s.get(&key()).and_then(|l| l.number), Some(12));
     }
 
     #[test]
-    fn several_pull_requests_or_an_error_give_none() {
+    fn no_answer_or_an_error_gives_none() {
         let mut s = InferredLinks::default();
         let now = Instant::now();
         s.due([live(Some("feat"))], true, now);
-        s.apply(&key(), "feat", Ok(vec![pr(1), pr(2)]));
+        s.apply(&key(), "feat", Ok(None));
         assert!(s.get(&key()).is_none());
         s.due([live(Some("feat"))], true, now + RETRY);
         s.apply(&key(), "feat", Err(offline()));
@@ -204,17 +207,17 @@ mod tests {
     }
 
     #[test]
-    fn a_branch_with_no_link_waits_before_it_is_looked_up_again() {
+    fn a_branch_waits_before_it_is_looked_up_again() {
         let mut s = InferredLinks::default();
         let now = Instant::now();
         s.due([live(Some("feat"))], true, now);
         s.apply(&key(), "feat", Err(offline()));
         assert!(s.due([live(Some("feat"))], true, now + RETRY / 2).is_empty());
         assert_eq!(s.due([live(Some("feat"))], true, now + RETRY).len(), 1);
-        s.apply(&key(), "feat", Ok(vec![]));
+        s.apply(&key(), "feat", Ok(None));
         // Another branch is another question, asked at once.
         assert_eq!(s.due([live(Some("other"))], true, now + RETRY).len(), 1);
-        s.apply(&key(), "other", Ok(vec![]));
+        s.apply(&key(), "other", Ok(None));
         // Ctrl+R asks again at once.
         assert!(s.due([live(Some("other"))], true, now + RETRY).is_empty());
         s.expire();
@@ -222,14 +225,38 @@ mod tests {
     }
 
     #[test]
-    fn a_link_found_is_kept_across_a_branch_change() {
+    fn the_same_branch_is_checked_again_and_the_guess_follows_the_answer() {
+        let mut s = InferredLinks::default();
+        let now = Instant::now();
+        s.due([live(Some("fix-ci"))], true, now);
+        // An old merged pull request on a reused branch name.
+        s.apply(&key(), "fix-ci", Ok(Some(pr(4))));
+        assert!(s.due([live(Some("fix-ci"))], true, now + RETRY / 2).is_empty());
+        // The session opens its own: it takes over.
+        assert_eq!(s.due([live(Some("fix-ci"))], true, now + RETRY).len(), 1);
+        s.apply(&key(), "fix-ci", Ok(Some(pr(30))));
+        assert_eq!(s.get(&key()).and_then(|l| l.number), Some(30));
+        // Offline: the guess stays.
+        assert_eq!(s.due([live(Some("fix-ci"))], true, now + RETRY * 2).len(), 1);
+        s.apply(&key(), "fix-ci", Err(offline()));
+        assert_eq!(s.get(&key()).and_then(|l| l.number), Some(30));
+        // No clear answer any more: the guess goes.
+        assert_eq!(s.due([live(Some("fix-ci"))], true, now + RETRY * 3).len(), 1);
+        s.apply(&key(), "fix-ci", Ok(None));
+        assert!(s.get(&key()).is_none());
+    }
+
+    #[test]
+    fn a_link_found_is_kept_across_a_branch_change_without_a_lookup() {
         let mut s = InferredLinks::default();
         let now = Instant::now();
         s.due([live(Some("feat"))], true, now);
-        s.apply(&key(), "feat", Ok(vec![pr(12)]));
+        s.apply(&key(), "feat", Ok(Some(pr(12))));
         s.expire();
         assert!(s.due([live(Some("other"))], true, now + RETRY * 2).is_empty());
         assert_eq!(s.get(&key()).and_then(|l| l.number), Some(12));
+        // Back on its branch, it is checked again as usual.
+        assert_eq!(s.due([live(Some("feat"))], true, now + RETRY * 2).len(), 1);
     }
 
     #[test]
@@ -237,15 +264,15 @@ mod tests {
         let mut s = InferredLinks::default();
         let now = Instant::now();
         s.due([live(Some("feat"))], true, now);
-        s.apply(&key(), "feat", Ok(vec![pr(12)]));
+        s.apply(&key(), "feat", Ok(Some(pr(12))));
         s.due([], true, now);
         assert!(s.get(&key()).is_none());
         // A lookup still under way when it stopped being live is dropped.
-        s.apply(&key(), "feat", Ok(vec![pr(12)]));
+        s.apply(&key(), "feat", Ok(Some(pr(12))));
         assert!(s.get(&key()).is_none());
         // Forgotten even without gh.
         s.due([live(Some("feat"))], true, now);
-        s.apply(&key(), "feat", Ok(vec![pr(12)]));
+        s.apply(&key(), "feat", Ok(Some(pr(12))));
         s.due([], false, now);
         assert!(s.get(&key()).is_none());
     }

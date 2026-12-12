@@ -65,12 +65,12 @@ pub enum AppEvent {
         git: Result<Option<Workspace>, AdapterError>,
         took: std::time::Duration,
     },
-    /// What `gh` said about the pull requests whose head is `branch`, for
-    /// the session `key`.
+    /// The pull request `gh` suggests for `branch`, if one clearly belongs
+    /// to it, for the session `key`.
     PrsLooked {
         key: SessionKey,
         branch: String,
-        result: Result<Vec<crate::model::Link>, AdapterError>,
+        result: Result<Option<crate::model::Link>, AdapterError>,
     },
     /// A session's permission hook asked, or stopped asking.
     Approval(approval::Event),
@@ -2292,7 +2292,7 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
                         let gate = pr_gate.clone();
                         tokio::spawn(async move {
                             let _permit = gate.acquire_owned().await;
-                            let result = crate::github::prs_for_branch(&cwd, &branch).await;
+                            let result = crate::github::pr_for_branch(&cwd, &branch).await;
                             let _ = tx.send(AppEvent::PrsLooked { key, branch, result }).await;
                         });
                     }
@@ -3978,7 +3978,7 @@ mod tests {
         app.absorb(AppEvent::PrsLooked {
             key: a.clone(),
             branch: "feat".into(),
-            result: Ok(vec![pr]),
+            result: Ok(Some(pr)),
         });
         let labels: Vec<String> = app
             .view_of(&a)

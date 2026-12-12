@@ -46,9 +46,12 @@ The running list suggests a pull request for a live session from the branch git 
 |---|---|
 | How | `gh pr list --head <branch> --state all` in the session's directory, through an authenticated `gh`. Read-only, never prompts, 10 s timeout. The evidence is `branch <name>`.[^github-rs] |
 | When | After a listing or a read of the directory, for live, listed sessions on a branch other than `main` or `master`, and only when `gh` is installed. At most two lookups run at once, and drawing the list never waits on one.[^inferred-rs] |
-| One match | That pull request becomes the session's inferred link. |
-| No match, several matches, or an error | No link. **With several pull requests for one branch, agnt picks none.** A failure (`gh` missing or signed out, offline, not a GitHub repository, timeout) is silent. The same branch is asked again after 10 minutes at the soonest, or at once on `Ctrl+R`.[^inferred-rs] |
-| Branch changes | A session keeps the link it found, even when its directory later moves to another branch; it is not looked up again. A session without one is asked about the new branch.[^inferred-rs] |
+| Which one | The branch's only open pull request; with none open, its only pull request of any state, so a merged one on a branch still checked out is suggested. An open one wins over earlier merged or closed ones that reused the branch name.[^github-rs] |
+| No clear answer | **With several open pull requests, or several finished ones and none open, agnt picks none.** No pull request at all gives none too.[^github-rs] |
+| Errors | A failure (`gh` missing or signed out, offline, not a GitHub repository, timeout) is silent and leaves the current guess as it was.[^inferred-rs] |
+| Checking again | The same branch is asked again every 10 minutes at the soonest, or at once on `Ctrl+R`. The new answer replaces the guess, and no clear answer clears it.[^inferred-rs] |
+| Branch changes | A session that has a guess keeps it when its directory moves to another branch, and the new branch is not looked up. A session without one is asked about the new branch.[^inferred-rs] |
+| Known limit | `--head` matches the branch name only, whatever the owner, so in a clone of a fork the guess can name another owner's pull request. That is one reason it is marked `?`.[^github-rs] |
 | Storage | Memory only, for the running TUI. A session that is no longer live forgets its link; `agnt list` never shows one. |
 
 [^link-rs]: src/model/link.rs
