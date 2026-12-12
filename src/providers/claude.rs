@@ -9,8 +9,7 @@
 //! Operations use the documented subcommands: `claude attach <id>`,
 //! `claude stop <id>`, `claude logs <id>`, `claude --resume <sessionId>`, and
 //! `claude --bg` to start. The short `id` is the operation handle; the
-//! `sessionId` UUID is the identity. Observed shapes are recorded in
-//! docs/p0-validation.md.
+//! `sessionId` UUID is the identity.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

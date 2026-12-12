@@ -31,7 +31,7 @@ impl RuntimeState {
         RuntimeState::Unknown,
     ];
 
-    /// Display label from the design doc (section 5).
+    /// Display label.
     pub fn label(self) -> &'static str {
         match self {
             RuntimeState::Starting => "Starting",

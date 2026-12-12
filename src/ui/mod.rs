@@ -23,7 +23,7 @@ mod markdown;
 /// the list in those.
 ///
 /// Colour is additive everywhere it appears. A state always has its glyph and
-/// its word as well (design.md §3), so a monochrome terminal loses nothing but
+/// its word as well, so a monochrome terminal loses nothing but
 /// the emphasis.
 ///
 /// The prompt's bubbles are the one exception and carry `bubblesextra`'s own
@@ -531,7 +531,7 @@ const W_GLYPH: usize = 2;
 const W_ASKS: usize = 40;
 
 /// A state's glyph. Paired with a word or a tally everywhere it appears —
-/// design.md §3 forbids conveying state by colour alone, and a glyph alone is
+/// state is never conveyed by colour alone, and a glyph alone is
 /// the same mistake in a different alphabet.
 fn state_glyph(state: RuntimeState) -> &'static str {
     match state {

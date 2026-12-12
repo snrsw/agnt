@@ -64,7 +64,7 @@ impl MetadataFile {
     }
 }
 
-/// Reads and updates `metadata.json` with the discipline from the design doc:
+/// Reads and updates `metadata.json` with this discipline:
 /// take the lock file, reload, apply, write a temp file, fsync, rename, unlock.
 #[derive(Debug, Clone)]
 pub struct MetadataStore {

@@ -2,8 +2,8 @@
 //! the shared `Session` model; tool-specific quirks stay inside each module.
 //!
 //! An operation an adapter cannot perform returns `Unsupported` with a reason,
-//! never a fake success. What each provider supports, and what has actually
-//! been validated, is recorded in `docs/p0-validation.md`.
+//! never a fake success. What each provider supports is listed in
+//! `docs/concepts/providers/capabilities.md` and by `agnt doctor`.
 
 pub mod claude;
 pub mod codex;

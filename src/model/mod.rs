@@ -1,6 +1,6 @@
 //! Shared session model used by the core, the TUI, and the adapters.
 //!
-//! The split follows the design doc: observed runtime state comes from the
+//! The split: observed runtime state comes from the
 //! provider (`Session`), user-owned classification lives in `SessionMeta`,
 //! and `SessionView` joins the two for display.
 

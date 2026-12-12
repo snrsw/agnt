@@ -3,7 +3,7 @@
 - Date: 2026-09-13
 - Status: **Proposed**
 - Subject: a TUI that manages local Claude Code and Codex sessions
-- Related document: [design.md](../design.md)
+- Related document: the design doc, which is not kept in this repository
 
 ## 1. What this record is
 

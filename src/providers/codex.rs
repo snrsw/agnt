@@ -3,16 +3,15 @@
 //! Codex has no scriptable session listing: `codex agents` is itself a TUI and
 //! the App Server is reached over a socket protocol. So discovery uses a
 //! **read-only history reader** over `~/.codex/sessions/**/rollout-*.jsonl`,
-//! whose first line is a `session_meta` record. The design doc allows this as
-//! long as the choice and the target format are stated, which is what this
-//! comment and docs/p0-validation.md do.
+//! whose first line is a `session_meta` record. This comment states that
+//! choice and the format it reads.
 //!
 //! Because that reader sees files and not processes, a discovered session's
 //! state is always Unknown: a rollout file says a conversation existed, never
 //! that it is running now. `attach`, `stop`, and `observe` stay unsupported
-//! until the App Server work in P0 (Q1/V4) is done — resuming a conversation
-//! is not the same as attaching to a running one, and guessing would risk a
-//! double execution.
+//! until the App Server protocol is validated (snrsw/agnt#35) — resuming a
+//! conversation is not the same as attaching to a running one, and guessing
+//! would risk a double execution.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -62,8 +61,7 @@ pub fn shell_quote(arg: &str) -> String {
 pub const BINARY: &str = "codex";
 
 /// Why the operations that need a live connection are unsupported.
-pub const APP_SERVER_REASON: &str =
-    "needs the Codex App Server protocol; record V4/V6 in docs/p0-validation.md first";
+pub const APP_SERVER_REASON: &str = "needs the Codex App Server protocol, which agnt does not use yet";
 
 /// Why `preview` is unsupported: the rollout transcript is read for the
 /// conversation pane (`conversation`), and no row excerpt is taken from it.

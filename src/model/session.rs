@@ -287,7 +287,7 @@ impl SessionView {
         self.meta.is_hidden()
     }
 
-    /// Title priority from the design doc (section 9):
+    /// Title priority:
     /// manual override, provider title, opening prompt excerpt, short ID.
     pub fn title(&self) -> (String, TitleSource) {
         if let Some(t) = self

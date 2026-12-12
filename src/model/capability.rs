@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-/// Adapter operations from the design doc (section 6).
+/// Adapter operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Operation {
     Discover,
