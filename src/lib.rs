@@ -1,6 +1,6 @@
 //! agnt — one list for local Claude Code and Codex sessions.
 //!
-//! Module map (design doc §4):
+//! Module map:
 //! - `cli`: clap parsing and non-interactive output
 //! - `app`: event loop, actions, in-memory state
 //! - `model`: Session, RuntimeState, WorkflowState, Link, Capability

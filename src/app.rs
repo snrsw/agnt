@@ -1311,7 +1311,7 @@ impl App {
             "No running session was started by agnt. Work inside each tool is unaffected.".to_string()
         } else {
             format!(
-                "agnt started {managed} session(s). Whether the runtime keeps them alive is undecided until P0 (docs/design.md §7)."
+                "agnt started {managed} running session(s). Quitting agnt does not stop them."
             )
         }
     }
@@ -2897,7 +2897,7 @@ mod tests {
     }
 
     /// Tab moves between the two views the list is built around, plus the
-    /// workflow grouping the design doc asks for, and comes back round.
+    /// workflow grouping, and comes back round.
     #[test]
     fn tab_cycles_the_views() {
         let dir = tempfile::tempdir().unwrap();

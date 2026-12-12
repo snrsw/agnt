@@ -1,7 +1,7 @@
-//! GitHub enrichment through an authenticated `gh` (design doc §9).
+//! GitHub enrichment through an authenticated `gh` .
 //!
 //! Only version detection exists so far; branch-to-PR candidate lookup is
-//! P2 work. When it lands it must stay read-only, treat results as inferred
+//! not built yet (snrsw/agnt#36). When it lands it must stay read-only, treat results as inferred
 //! candidates (never overwriting manual links), and refuse to pick one PR
 //! when several match the same branch.
 

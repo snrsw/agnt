@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
 
-/// Logical file layout from the design doc (section 8). The base directory
+/// Logical file layout (see `docs/concepts/storage/data-ownership.md`). The base directory
 /// follows the OS convention via `directories`; `AGNT_DATA_DIR` overrides it
 /// (used by tests and for demos).
 #[derive(Debug, Clone, PartialEq, Eq)]
