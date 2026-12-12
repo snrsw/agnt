@@ -32,7 +32,7 @@ A GitHub PR or issue URL becomes `PullRequest` or `Issue` with its repository an
 | `provider` | A field the provider reports | 2 |
 | `inferred` | agnt, from the session's branch through `gh` (see below) | 3 |
 
-**An inferred link never overwrites a manual one, and it is shown as a guess.** When two sources give the same URL, the higher-priority source wins, so a guess never appears beside a link the user or the provider already gave.[^session-rs]
+**An inferred link never overwrites a manual one, and it is shown as a guess.** When two sources give the same GitHub PR or issue (however its URL is written, such as `/pull/12/files`), or the same URL for any other link, the higher-priority source wins, so a guess never appears beside a link the user or the provider already gave.[^session-rs]
 
 Each link keeps the evidence it was attached from. A later HEAD change in the same directory therefore does not silently re-link the session. For an inferred link this holds only within one run of agnt: guesses are not stored, so a new run, or a session that comes back after stopping, being hidden, or dropping out of a listing, looks up its current branch again (see below).
 

@@ -334,9 +334,9 @@ impl SessionView {
         }
     }
 
-    /// Manual links first, then provider, then inferred; duplicates by URL
-    /// keep the higher-priority source, so a guess never shadows a link the
-    /// user or the provider gave.
+    /// Manual links first, then provider, then inferred; duplicates (the same
+    /// GitHub PR or issue, or else the same URL) keep the higher-priority
+    /// source, so a guess never shadows a link the user or the provider gave.
     pub fn links(&self) -> Vec<Link> {
         let manual = self.meta.links.iter().cloned().map(|mut l| {
             l.source = LinkSource::Manual;
@@ -348,8 +348,17 @@ impl SessionView {
             .collect();
         // Stable: links of one source keep their order.
         all.sort_by_key(|l| l.source);
+        // A GitHub PR or issue is the same link however its URL is written
+        // (`/pull/7/files`, another case, a fragment); anything else is
+        // compared by URL.
         let mut seen = std::collections::HashSet::new();
-        all.retain(|l| seen.insert(l.url.clone()));
+        all.retain(|l| {
+            let key = match (&l.repo, l.number) {
+                (Some(repo), Some(n)) => format!("{}:{}#{n}", l.kind.label(), repo.to_lowercase()),
+                _ => l.url.clone(),
+            };
+            seen.insert(key)
+        });
         all
     }
 
@@ -591,6 +600,23 @@ mod tests {
             .push(Link::from_url(pr, LinkSource::Provider).unwrap());
         assert_eq!(v.links().len(), 1);
         assert_eq!(v.links()[0].source, LinkSource::Provider);
+    }
+
+    #[test]
+    fn the_same_pr_written_another_way_is_one_link() {
+        let mut v = view("a");
+        v.inferred = Some(Link::from_url("https://github.com/o/r/pull/7", LinkSource::Inferred).unwrap());
+        v.meta
+            .upsert_link(Link::from_url("https://github.com/O/R/pull/7/files", LinkSource::Manual).unwrap());
+        let links = v.links();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].source, LinkSource::Manual);
+        // An issue with the same number is a different thing.
+        let mut v = view("b");
+        v.inferred = Some(Link::from_url("https://github.com/o/r/pull/7", LinkSource::Inferred).unwrap());
+        v.meta
+            .upsert_link(Link::from_url("https://github.com/o/r/issues/7", LinkSource::Manual).unwrap());
+        assert_eq!(v.links().len(), 2);
     }
 
     #[test]
