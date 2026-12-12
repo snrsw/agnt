@@ -1540,6 +1540,10 @@ impl App {
                 // prompt below; any other chord on Enter just backs out.
                 KeyCode::Enter if key.modifiers.is_empty() => {
                     self.mode = Mode::Normal;
+                    // Attaching to a session being removed helps nobody.
+                    if self.opening.as_ref().is_some_and(|o| o.key == target) {
+                        self.cancel_opening("the session is being deleted");
+                    }
                     vec![Effect::Delete(target)]
                 }
                 KeyCode::Enter if !key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
@@ -1564,11 +1568,11 @@ impl App {
             Mode::ChooseAction { key: target } => match key.code {
                 KeyCode::Enter => {
                     self.mode = Mode::Normal;
-                    vec![Effect::Attach(target)]
+                    self.open(target, true)
                 }
                 KeyCode::Char('r') => {
                     self.mode = Mode::Normal;
-                    vec![Effect::Resume(target)]
+                    self.open(target, false)
                 }
                 KeyCode::Esc => {
                     self.mode = Mode::Normal;
@@ -1611,9 +1615,7 @@ impl App {
                         self.mode = Mode::Normal;
                         self.answer(id, Answer::Pass);
                         match target {
-                            Some(key) if self.can_attach(key.provider) => {
-                                vec![Effect::Attach(key)]
-                            }
+                            Some(key) if self.can_attach(key.provider) => self.open(key, true),
                             Some(key) => {
                                 self.mode = Mode::Message(format!(
                                     "{} asks again in the terminal it runs in.",
@@ -1705,6 +1707,9 @@ impl App {
                 InputMode::Shell => InputMode::Task,
             };
             if self.input_mode == InputMode::Shell {
+                // Keys now go to the shell; a hand-off mid-command would
+                // send the rest of them to the agent.
+                self.cancel_opening("you switched to the shell");
                 // Starting a shell is expensive, so it waits until shell mode
                 // is actually opened; after that the same one is kept, which
                 // is what makes its history and its directory persist.
@@ -1841,8 +1846,8 @@ impl App {
             return Vec::new();
         }
         match v.state() {
-            s if s.is_live() => vec![Effect::Attach(k)],
-            RuntimeState::Stopped => vec![Effect::Resume(k)],
+            s if s.is_live() => self.open(k, true),
+            RuntimeState::Stopped => self.open(k, false),
             _ => {
                 self.mode = Mode::ChooseAction { key: k };
                 Vec::new()
@@ -1872,6 +1877,26 @@ impl App {
                 prompt: Some(prompt),
             },
         }]
+    }
+
+    /// Attach to `key`, or resume it, as an effect, claiming the one open
+    /// slot here, where the key is pressed, so a later key in the same batch
+    /// (Esc, a confirmed delete, the shell) can still cancel it. Nothing while
+    /// another open is being prepared.
+    fn open(&mut self, key: SessionKey, attach: bool) -> Vec<Effect> {
+        if self.begin_opening(&key).is_none() {
+            return Vec::new();
+        }
+        vec![if attach {
+            Effect::Attach(key)
+        } else {
+            Effect::Resume(key)
+        }]
+    }
+
+    /// The token of the open claimed for `key`, if it is still wanted.
+    pub fn open_token(&self, key: &SessionKey) -> Option<u64> {
+        self.opening.as_ref().filter(|o| &o.key == key).map(|o| o.token)
     }
 
     /// Claim the one attach-or-resume slot for `key`: the token its plan
@@ -1913,6 +1938,8 @@ impl App {
             Some("you moved on")
         } else if self.mode != Mode::Normal {
             Some("a dialog is open")
+        } else if self.input_mode == InputMode::Shell {
+            Some("you switched to the shell")
         } else if !self.sessions.contains_key(key) {
             Some("the session is gone")
         } else {
@@ -2490,15 +2517,16 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
                         Effect::Resume(key) => (key, false),
                         _ => unreachable!("outer pattern admits only these two"),
                     };
+                    // The slot was claimed when the key was pressed; a later
+                    // key in the same batch may have given it up already.
+                    let Some(token) = app.open_token(&key) else {
+                        continue;
+                    };
                     if adapter_for(&adapters, key.provider).is_none() {
+                        app.cancel_opening("no adapter");
                         app.mode = Mode::Message(format!("no adapter for {}", key.provider.label()));
                         continue;
                     }
-                    // One at a time: a second Enter while the first is
-                    // still being checked must not open the session twice.
-                    let Some(token) = app.begin_opening(&key) else {
-                        continue;
-                    };
                     app.forget_waiting(&key);
                     // Off the loop: attach may ask the provider first (Claude's
                     // listing, the Codex daemon), and the list keeps drawing
@@ -2817,6 +2845,82 @@ mod tests {
         app.apply_deleted(k.clone(), Ok(()));
         let effects = app.absorb(planned(&k, token));
         assert!(!hands_over(&mut app, &effects));
+    }
+
+    /// Enter on a live row, as the user does it: the open is claimed by
+    /// the key, and the effect asks the loop to fetch the plan.
+    fn enter_on_a(dir: &tempfile::TempDir) -> (App, SessionKey, u64) {
+        let mut app = app_with(dir, vec![session(Provider::Codex, "a", RuntimeState::Unknown)]);
+        let k = SessionKey::new(Provider::Codex, "a");
+        // The daemon reports it, so Enter attaches.
+        app.apply_observed(vec![k.clone()], Ok(vec![observed("a", RuntimeState::Idle)]));
+        app.selected = Some(k.clone());
+        assert_eq!(
+            app.handle_key(code(KeyCode::Enter)),
+            vec![Effect::Attach(k.clone())]
+        );
+        let token = app.open_token(&k).expect("claimed by the key");
+        (app, k, token)
+    }
+
+    #[test]
+    fn the_normal_path_from_enter_still_hands_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, k, token) = enter_on_a(&dir);
+        let effects = app.absorb(planned(&k, token));
+        assert!(hands_over(&mut app, &effects));
+    }
+
+    /// Enter then Esc read in one batch: the loop sees the Attach effect
+    /// only after Esc, and starts nothing.
+    #[test]
+    fn enter_then_esc_in_one_batch_starts_no_hand_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, k, _) = enter_on_a(&dir);
+        app.handle_key(code(KeyCode::Esc));
+        assert_eq!(
+            app.open_token(&k),
+            None,
+            "the loop's effect arm finds nothing to fetch"
+        );
+    }
+
+    /// Confirming the delete gives the open up at once, before `Deleted`
+    /// comes back, so the user is never attached to a session being removed.
+    #[test]
+    fn a_plan_arriving_after_the_delete_is_confirmed_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, k, token) = enter_on_a(&dir);
+        app.mode = Mode::DeleteDialog {
+            key: k.clone(),
+            live: true,
+        };
+        assert_eq!(
+            app.handle_key(code(KeyCode::Enter)),
+            vec![Effect::Delete(k.clone())]
+        );
+        let effects = app.absorb(planned(&k, token));
+        assert!(!hands_over(&mut app, &effects));
+        assert!(app.sessions.contains_key(&k), "Deleted has not come back yet");
+    }
+
+    /// In shell mode every key goes to the shell; a hand-off then would send
+    /// the rest of a command to the agent.
+    #[test]
+    fn a_plan_arriving_after_switching_to_the_shell_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, k, token) = enter_on_a(&dir);
+        app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(app.input_mode, InputMode::Shell);
+        let effects = app.absorb(planned(&k, token));
+        assert!(!hands_over(&mut app, &effects));
+        // Even if the open had survived, shell mode alone makes it stale.
+        app.open_tokens += 1;
+        app.opening = Some(Opening {
+            token: app.open_tokens,
+            key: k.clone(),
+        });
+        assert!(!app.claim_hand_over(app.open_tokens, &k));
     }
 
     /// "opening …" shows over a standing footer warning without replacing it.
@@ -3189,6 +3293,8 @@ mod tests {
             app.handle_key(code(KeyCode::Enter)).as_slice(),
             [Effect::Attach(_)]
         ));
+        // Only one open at a time; this one is done with.
+        app.cancel_opening("test");
         app.selected = Some(SessionKey::new(Provider::Codex, "stop"));
         assert!(matches!(
             app.handle_key(code(KeyCode::Enter)).as_slice(),
