@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.8](https://github.com/snrsw/agnt/compare/0.0.7...0.0.8) - 2026-12-12
+
+### Other Changes
+- 📝(capabilities): say preview is unsupported for Claude too, with current reasons by @snrsw in https://github.com/snrsw/agnt/pull/38
+- 📝 Stop pointing at the untracked design doc and P0 validation notes by @snrsw in https://github.com/snrsw/agnt/pull/39
+
 ## [0.0.7](https://github.com/snrsw/agnt/compare/0.0.6...0.0.7) - 2026-12-11
 
 ### Other Changes
