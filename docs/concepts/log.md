@@ -1,7 +1,7 @@
 # Update Log
 
 ## 2026-12-12
-* **Update**: [Capabilities](/providers/capabilities.md) now lists `preview` as unsupported for Claude Code too, matching the adapter, and says why: the transcripts are read for the [conversation pane](/ui/conversation-pane.md), not for a row excerpt. The reasons `agnt doctor` prints for it no longer ask for a transcript source that now exists.
+* **Update**: [Capabilities](/providers/capabilities.md) now lists `preview` as unsupported for Claude Code too, matching the adapter, as do the [Claude Code](/providers/claude-code.md) and [Codex](/providers/codex.md) operation tables, and says why: the transcripts are read for the [conversation pane](/ui/conversation-pane.md), not for a row excerpt. The reasons `agnt doctor` prints for it no longer ask for a transcript source that now exists.
 
 ## 2026-12-11
 * **Update**: [Approve from the list](/operations/approve.md): `agnt hook install` adds the permission hook to Claude Code's and Codex's user settings, once, changing nothing already in the files, with `agnt doctor` saying how to replace a line whose agnt is gone; `agnt hook uninstall` takes agnt's own lines out, and `agnt doctor` shows where the hook is. It refuses a hook binary that others could swap, through any file, link or directory on the way to it (`/tmp` included, the Nix store allowed), root writing another user's file, and a file it cannot read or write. Codex's trust step in `/hooks` stays the user's. [Data ownership](/storage/data-ownership.md) names the tools' hook settings as the one place outside its data directory that agnt writes, on request only.

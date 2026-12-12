@@ -26,6 +26,7 @@ All operations go through the official `claude` CLI.[^claude-rs]
 | resume | `claude --resume <conversation uuid>` |
 | stop | `claude stop <job id>` |
 | delete | `claude stop` if still listed as active, then `claude rm` |
+| preview | Unsupported: `claude logs` returns the terminal screen, not the conversation |
 
 # Two identifiers
 
