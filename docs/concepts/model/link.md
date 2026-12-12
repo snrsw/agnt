@@ -12,11 +12,17 @@ sources:
   - id: session-rs
     resource: https://github.com/snrsw/agnt/blob/main/src/model/session.rs
     title: src/model/session.rs
+  - id: github-rs
+    resource: https://github.com/snrsw/agnt/blob/main/src/github.rs
+    title: src/github.rs
+  - id: inferred-rs
+    resource: https://github.com/snrsw/agnt/blob/main/src/inferred.rs
+    title: src/inferred.rs
 ---
 
 # Kinds
 
-A GitHub PR or issue URL becomes `PullRequest` or `Issue` with its repository and number; the list shows `PR #123` or `issue #98`. Any other http(s) URL becomes `Other`.[^link-rs]
+A GitHub PR or issue URL becomes `PullRequest` or `Issue` with its repository and number; the list shows `PR #123` or `issue #98`. Any other http(s) URL becomes `Other`. An inferred link is labelled as a guess with a trailing `?`: `PR #12?`.[^link-rs]
 
 # Sources and priority
 
@@ -24,13 +30,28 @@ A GitHub PR or issue URL becomes `PullRequest` or `Issue` with its repository an
 |---|---|---|
 | `manual` | The user, by editing `metadata.json` (the list has no key for it as of 2026-12-07) | 1 |
 | `provider` | A field the provider reports | 2 |
-| `inferred` | agnt, from evidence such as a branch name | 3 |
+| `inferred` | agnt, from the session's branch through `gh` (see below) | 3 |
 
-**An inferred link never overwrites a manual one, and it is shown as a guess.** When two sources give the same URL, the higher-priority source wins.[^session-rs] As of 2026-10-18 the model supports inferred links, but no code produces them yet; GitHub support is limited to detecting `gh`.
+**An inferred link never overwrites a manual one, and it is shown as a guess.** When two sources give the same URL, the higher-priority source wins, so a guess never appears beside a link the user or the provider already gave.[^session-rs]
 
 Each link keeps the evidence it was attached from. A later HEAD change in the same directory therefore does not silently re-link the session.
 
-Manual links are stored in `metadata.json`; observed links only in the cache. See [Session](/model/session.md).
+Manual links are stored in `metadata.json`; observed links only in the cache. Inferred links are never stored. See [Session](/model/session.md).
+
+# Inferred pull requests
+
+The running list suggests a pull request for a live session from the branch git last saw its directory on:
+
+| Rule | Behaviour |
+|---|---|
+| How | `gh pr list --head <branch> --state all` in the session's directory, through an authenticated `gh`. Read-only, never prompts, 10 s timeout. The evidence is `branch <name>`.[^github-rs] |
+| When | After a listing or a read of the directory, for live, listed sessions on a branch other than `main` or `master`, and only when `gh` is installed. At most two lookups run at once, and drawing the list never waits on one.[^inferred-rs] |
+| One match | That pull request becomes the session's inferred link. |
+| No match, several matches, or an error | No link. **With several pull requests for one branch, agnt picks none.** A failure (`gh` missing or signed out, offline, not a GitHub repository, timeout) is silent. The same branch is asked again after 10 minutes at the soonest, or at once on `Ctrl+R`.[^inferred-rs] |
+| Branch changes | A session keeps the link it found, even when its directory later moves to another branch; it is not looked up again. A session without one is asked about the new branch.[^inferred-rs] |
+| Storage | Memory only, for the running TUI. A session that is no longer live forgets its link; `agnt list` never shows one. |
 
 [^link-rs]: src/model/link.rs
 [^session-rs]: src/model/session.rs
+[^github-rs]: src/github.rs
+[^inferred-rs]: src/inferred.rs

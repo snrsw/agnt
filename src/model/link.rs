@@ -97,10 +97,15 @@ impl Link {
     }
 
     /// Short form for the list column, e.g. `PR #123`, `issue #98`, `link`.
+    /// An inferred link is a guess and says so: `PR #123?`.
     pub fn short_label(&self) -> String {
-        match self.number {
+        let label = match self.number {
             Some(n) => format!("{} #{n}", self.kind.label()),
             None => self.kind.label().to_string(),
+        };
+        match self.source {
+            LinkSource::Inferred => format!("{label}?"),
+            LinkSource::Manual | LinkSource::Provider => label,
         }
     }
 }
@@ -128,6 +133,12 @@ mod tests {
         assert_eq!(l.kind, LinkKind::Issue);
         assert_eq!(l.number, Some(98));
         assert_eq!(l.short_label(), "issue #98");
+    }
+
+    #[test]
+    fn an_inferred_link_is_labelled_as_a_guess() {
+        let l = Link::from_url("https://github.com/example/api/pull/12", LinkSource::Inferred).unwrap();
+        assert_eq!(l.short_label(), "PR #12?");
     }
 
     #[test]

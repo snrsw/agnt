@@ -66,7 +66,22 @@ pub async fn run_read_only(
     cwd: Option<&Path>,
     timeout: Duration,
 ) -> Result<Output, AdapterError> {
+    run_read_only_env(program, args, cwd, timeout, &[]).await
+}
+
+/// `run_read_only` with these variables set too, for a program other than
+/// git that runs git itself (`gh`).
+pub async fn run_read_only_env(
+    program: &Path,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    env: &[(&str, &str)],
+) -> Result<Output, AdapterError> {
     run_with(program, args, cwd, timeout, |cmd| {
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
         if let Some(path) = std::env::var_os("PATH") {
             let absolute = std::env::split_paths(&path).filter(|d| d.is_absolute());
             if let Ok(joined) = std::env::join_paths(absolute) {

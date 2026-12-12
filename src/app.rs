@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use crate::approval::{self, Answer, Pending};
+use crate::inferred::{self, InferredLinks};
 use crate::model::{
     Origin, Provider, Runtime, RuntimeState, Session, SessionKey, SessionMeta, SessionView, View, Workspace,
     session::sort_views,
@@ -63,6 +64,13 @@ pub enum AppEvent {
         cwd: PathBuf,
         git: Result<Option<Workspace>, AdapterError>,
         took: std::time::Duration,
+    },
+    /// What `gh` said about the pull requests whose head is `branch`, for
+    /// the session `key`.
+    PrsLooked {
+        key: SessionKey,
+        branch: String,
+        result: Result<Vec<crate::model::Link>, AdapterError>,
     },
     /// A session's permission hook asked, or stopped asking.
     Approval(approval::Event),
@@ -274,6 +282,8 @@ pub enum Effect {
     RunPlan(Box<AttachPlan>),
     /// Read these directories of live sessions with git.
     ReadWorkspaces(Vec<PathBuf>),
+    /// Ask `gh` for the pull requests of these sessions' branches.
+    LookUpPrs(Vec<inferred::Lookup>),
     /// Tell the terminal that sessions have started waiting on the user.
     Notify(String),
     Quit,
@@ -410,6 +420,12 @@ pub struct App {
     /// the sessions, joined in when a row is drawn, and never cached: nothing
     /// shown predates this run.
     workspaces: Workspaces,
+    /// The pull requests `gh` suggests for live sessions, from the branch in
+    /// `workspaces`. Joined in when a row is drawn, never stored.
+    inferred: InferredLinks,
+    /// Whether `gh` is installed, so lookups are worth offering. Set by the
+    /// event loop; off elsewhere (`agnt list`, tests).
+    pub gh: bool,
     /// Permission requests the sessions' hooks are holding open, oldest
     /// first. Each holds the only line back to its hook, so dropping one
     /// answers it with "no decision" and the tool asks the user itself.
@@ -488,6 +504,8 @@ impl App {
             notice: None,
             erase_run: None,
             workspaces: Workspaces::default(),
+            inferred: InferredLinks::default(),
+            gh: false,
             approvals: Vec::new(),
             focused: true,
             approval_opened: None,
@@ -534,6 +552,10 @@ impl App {
             workspace: self
                 .is_live_listed(s)
                 .then(|| self.workspaces.get(&s.cwd).cloned())
+                .flatten(),
+            inferred: self
+                .is_live_listed(s)
+                .then(|| self.inferred.get(&s.key).cloned())
                 .flatten(),
         }
     }
@@ -1079,6 +1101,22 @@ impl App {
     pub fn workspaces_due(&mut self, now: std::time::Instant) -> Vec<PathBuf> {
         let live: Vec<PathBuf> = self.live_dirs().cloned().collect();
         self.workspaces.due(live, now)
+    }
+
+    /// Pull request lookups to make now: for live, listed sessions whose
+    /// directory git last saw on a branch.
+    pub fn prs_due(&mut self, now: std::time::Instant) -> Vec<inferred::Lookup> {
+        let live: Vec<inferred::Live> = self
+            .sessions
+            .values()
+            .filter(|s| self.is_live_listed(s))
+            .map(|s| inferred::Live {
+                key: s.key.clone(),
+                cwd: s.cwd.clone(),
+                branch: self.workspaces.get(&s.cwd).and_then(|w| w.branch.clone()),
+            })
+            .collect();
+        self.inferred.due(live, self.gh, now)
     }
 
     fn live_dirs(&self) -> impl Iterator<Item = &PathBuf> {
@@ -1707,6 +1745,7 @@ impl App {
             KeyCode::Char('f') if ctrl => self.mode = Mode::Search,
             KeyCode::Char('r') if ctrl => {
                 self.workspaces.expire();
+                self.inferred.expire();
                 return vec![Effect::Refresh];
             }
             // One switch for everything folded away: stopped sessions,
@@ -1794,6 +1833,7 @@ impl App {
             }
         );
         let done = matches!(event, AppEvent::RefreshDone);
+        let read = matches!(event, AppEvent::WorkspaceRead { .. });
         let mut effects = Vec::new();
         if let AppEvent::Approval(approval::Event::Asked(p)) = event {
             // A request is the moment the user is needed, whatever the
@@ -1823,6 +1863,14 @@ impl App {
             let due = self.workspaces_due(std::time::Instant::now());
             if !due.is_empty() {
                 effects.push(Effect::ReadWorkspaces(due));
+            }
+        }
+        // A branch is known once its directory has been read, so a lookup
+        // can follow the read rather than wait for the next listing.
+        if done || read {
+            let due = self.prs_due(std::time::Instant::now());
+            if !due.is_empty() {
+                effects.push(Effect::LookUpPrs(due));
             }
         }
         effects.extend(self.waiting_notice().map(Effect::Notify));
@@ -1894,6 +1942,7 @@ impl App {
             // The shell drew; the next frame picks the screen up.
             AppEvent::ShellDrew => {}
             AppEvent::WorkspaceRead { cwd, git, took } => self.workspaces.apply_read(&cwd, git, took),
+            AppEvent::PrsLooked { key, branch, result } => self.inferred.apply(&key, &branch, result),
             // `absorb` takes these, so it can say so.
             AppEvent::Approval(approval::Event::Asked(p)) => {
                 self.take_approval(p);
@@ -2149,6 +2198,10 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
     // The branch and uncommitted work shown on live rows, read after each
     // listing. A few directories at a time, so many never crowd the machine.
     let workspace_gate = Arc::new(tokio::sync::Semaphore::new(4));
+    // Pull requests suggested from those branches, through `gh`. Each
+    // lookup reaches the network, so two at a time at most.
+    app.gh = crate::github::gh_lookup_binary().is_some();
+    let pr_gate = Arc::new(tokio::sync::Semaphore::new(2));
 
     let mut effects: Vec<Effect> = Vec::new();
     loop {
@@ -2230,6 +2283,17 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
                             let git = crate::git::observe(&cwd).await;
                             let took = started.elapsed();
                             let _ = tx.send(AppEvent::WorkspaceRead { cwd, git, took }).await;
+                        });
+                    }
+                }
+                Effect::LookUpPrs(lookups) => {
+                    for inferred::Lookup { key, cwd, branch } in lookups {
+                        let tx = ev_tx.clone();
+                        let gate = pr_gate.clone();
+                        tokio::spawn(async move {
+                            let _permit = gate.acquire_owned().await;
+                            let result = crate::github::prs_for_branch(&cwd, &branch).await;
+                            let _ = tx.send(AppEvent::PrsLooked { key, branch, result }).await;
                         });
                     }
                 }
@@ -3875,6 +3939,62 @@ mod tests {
         }
         let stopped = app.view_of(&SessionKey::new(Provider::Claude, "c")).unwrap();
         assert_eq!(stopped.changes_label(), "");
+    }
+
+    /// The lookups each event asks for.
+    fn lookups(effects: &[Effect]) -> Vec<inferred::Lookup> {
+        effects
+            .iter()
+            .flat_map(|e| match e {
+                Effect::LookUpPrs(l) => l.clone(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_live_branch_is_looked_up_once_read_and_its_pr_shown_as_a_guess() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = PathBuf::from("/srv/proj");
+        let mut app = live_and_stopped(&dir, &cwd);
+        app.gh = true;
+        // No branch read yet: nothing to look up.
+        assert!(lookups(&app.absorb(AppEvent::RefreshDone)).is_empty());
+        let asked = lookups(&app.absorb(AppEvent::WorkspaceRead {
+            cwd: cwd.clone(),
+            git: Ok(Some(workspace("feat"))),
+            took: FAST,
+        }));
+        // The two live rows, not the stopped one.
+        let ids: Vec<_> = asked.iter().map(|l| l.key.native_session_id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+        assert!(asked.iter().all(|l| l.branch == "feat" && l.cwd == cwd));
+        let a = SessionKey::new(Provider::Claude, "a");
+        let pr = crate::model::Link::from_url(
+            "https://github.com/o/r/pull/12",
+            crate::model::LinkSource::Inferred,
+        )
+        .unwrap();
+        app.absorb(AppEvent::PrsLooked {
+            key: a.clone(),
+            branch: "feat".into(),
+            result: Ok(vec![pr]),
+        });
+        let labels: Vec<String> = app
+            .view_of(&a)
+            .unwrap()
+            .links()
+            .iter()
+            .map(|l| l.short_label())
+            .collect();
+        assert_eq!(labels, ["PR #12?"]);
+        // Still under way for "b"; found for "a": nothing more to ask.
+        assert!(lookups(&app.absorb(AppEvent::RefreshDone)).is_empty());
+        // Without gh, nothing is ever asked.
+        let mut app = live_and_stopped(&dir, &cwd);
+        app.workspaces_due(std::time::Instant::now());
+        app.workspaces.apply_read(&cwd, Ok(Some(workspace("feat"))), FAST);
+        assert!(lookups(&app.absorb(AppEvent::RefreshDone)).is_empty());
     }
 
     // ----- telling the user a session waits on them --------------------

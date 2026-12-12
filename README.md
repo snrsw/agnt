@@ -112,7 +112,7 @@ Stopped sessions and saved history are folded away by default (`Ctrl+O` shows th
 | Claude | Discover, observe, start, attach, resume, stop, delete |
 | Codex | Discover, start, resume, delete; attach, observe, and stop need the Codex App Server |
 | Git | Branch and uncommitted work of each live session's directory |
-| GitHub | `gh` detection only |
+| GitHub | Suggests a live session's PR from its branch through an authenticated `gh` (read-only), shown as a guess (`PR #12?`); none when several PRs share the branch |
 
 Claude support uses the official CLI (`claude agents --json`, `claude attach`, `--resume`, `--bg`). Codex has no scriptable listing, so agnt reads `~/.codex/sessions` read-only; Codex rows show state Unknown. `agnt doctor` lists each unsupported operation and the reason.
 

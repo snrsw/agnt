@@ -28,6 +28,7 @@ sources:
 | Titles, [workflow state](/model/workflow-state.md), manual [links](/model/link.md), hidden markers | The user, through agnt | `metadata.json` |
 | Last observed list | Nobody; it is regenerated | `sessions-cache.json` |
 | A live session's branch and uncommitted work | git | Memory only, for the running TUI |
+| A live session's [inferred pull request](/model/link.md) | GitHub, through `gh` | Memory only, for the running TUI |
 | Permission requests waiting on the user | The session's tool | Memory only; `approvals.sock` exists only while the list runs ([Approve from the list](/operations/approve.md)) |
 | Settings and CLI paths | The user | `config.toml` (optional) |
 | The tools' hook settings | Each tool, edited by the user | The tool's own user settings; agnt adds or removes only its hook entry, and only on `agnt hook install` / `uninstall` ([Approve from the list](/operations/approve.md)) |

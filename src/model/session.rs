@@ -274,6 +274,9 @@ pub struct SessionView {
     pub meta: SessionMeta,
     /// What git says about the directory now; only live, listed rows have it.
     pub workspace: Option<Workspace>,
+    /// The pull request `gh` suggests from that branch, held in memory only;
+    /// only live, listed rows have it.
+    pub inferred: Option<Link>,
 }
 
 impl SessionView {
@@ -332,24 +335,21 @@ impl SessionView {
     }
 
     /// Manual links first, then provider, then inferred; duplicates by URL
-    /// keep the higher-priority source.
+    /// keep the higher-priority source, so a guess never shadows a link the
+    /// user or the provider gave.
     pub fn links(&self) -> Vec<Link> {
-        let mut all: Vec<Link> = self
-            .meta
-            .links
-            .iter()
-            .cloned()
-            .map(|mut l| {
-                l.source = LinkSource::Manual;
-                l
-            })
+        let manual = self.meta.links.iter().cloned().map(|mut l| {
+            l.source = LinkSource::Manual;
+            l
+        });
+        let mut all: Vec<Link> = manual
+            .chain(self.session.links.iter().cloned())
+            .chain(self.inferred.iter().cloned())
             .collect();
-        for l in &self.session.links {
-            if !all.iter().any(|m| m.url == l.url) {
-                all.push(l.clone());
-            }
-        }
+        // Stable: links of one source keep their order.
         all.sort_by_key(|l| l.source);
+        let mut seen = std::collections::HashSet::new();
+        all.retain(|l| seen.insert(l.url.clone()));
         all
     }
 
@@ -511,6 +511,7 @@ mod tests {
             session: Session::new(key.clone(), "/tmp/x"),
             meta: SessionMeta::new(key),
             workspace: None,
+            inferred: None,
         }
     }
 
@@ -559,6 +560,37 @@ mod tests {
         assert_eq!(links[0].source, LinkSource::Manual);
         assert_eq!(links[0].kind, LinkKind::PullRequest);
         assert_eq!(links[1].kind, LinkKind::Issue);
+    }
+
+    #[test]
+    fn an_inferred_link_comes_last_and_never_shadows_another() {
+        let mut v = view("a");
+        let pr = "https://github.com/o/r/pull/7";
+        v.inferred = Some(Link::from_url(pr, LinkSource::Inferred).unwrap());
+        v.session
+            .links
+            .push(Link::from_url("https://github.com/o/r/issues/2", LinkSource::Provider).unwrap());
+        let links = v.links();
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].source, LinkSource::Provider);
+        assert_eq!(links[1].source, LinkSource::Inferred);
+        assert_eq!(links[1].short_label(), "PR #7?");
+        // The same URL linked by hand: one link, the manual one.
+        v.meta
+            .upsert_link(Link::from_url(pr, LinkSource::Manual).unwrap());
+        let links = v.links();
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].source, LinkSource::Manual);
+        assert_eq!(links[0].short_label(), "PR #7");
+        assert!(links.iter().all(|l| l.source != LinkSource::Inferred));
+        // And from the provider: the provider's.
+        let mut v = view("b");
+        v.inferred = Some(Link::from_url(pr, LinkSource::Inferred).unwrap());
+        v.session
+            .links
+            .push(Link::from_url(pr, LinkSource::Provider).unwrap());
+        assert_eq!(v.links().len(), 1);
+        assert_eq!(v.links()[0].source, LinkSource::Provider);
     }
 
     #[test]
