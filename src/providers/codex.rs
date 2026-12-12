@@ -61,8 +61,7 @@ pub fn shell_quote(arg: &str) -> String {
 pub const BINARY: &str = "codex";
 
 /// Why the operations that need a live connection are unsupported.
-pub const APP_SERVER_REASON: &str =
-    "needs the Codex App Server protocol, which agnt does not use yet";
+pub const APP_SERVER_REASON: &str = "needs the Codex App Server protocol, which agnt does not use yet";
 
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const DELETE_TIMEOUT: Duration = Duration::from_secs(30);

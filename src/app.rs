@@ -1310,9 +1310,7 @@ impl App {
         if managed == 0 {
             "No running session was started by agnt. Work inside each tool is unaffected.".to_string()
         } else {
-            format!(
-                "agnt started {managed} running session(s). Quitting agnt does not stop them."
-            )
+            format!("agnt started {managed} running session(s). Quitting agnt does not stop them.")
         }
     }
 
