@@ -41,15 +41,27 @@ impl Operation {
 
 /// Whether the running provider version supports an operation.
 /// Unsupported operations carry a reason so `doctor` and the UI can show it;
-/// they are never reported as success.
+/// they are never reported as success. A supported operation that means
+/// something narrower than its name carries a note saying what.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "support", rename_all = "snake_case")]
 pub enum Support {
     Supported,
-    Unsupported { reason: String },
+    /// Supported, with what it does here, such as Codex's stop only
+    /// interrupting the current turn.
+    SupportedAs {
+        note: String,
+    },
+    Unsupported {
+        reason: String,
+    },
 }
 
 impl Support {
+    pub fn supported_as(note: impl Into<String>) -> Self {
+        Support::SupportedAs { note: note.into() }
+    }
+
     pub fn unsupported(reason: impl Into<String>) -> Self {
         Support::Unsupported {
             reason: reason.into(),
@@ -57,7 +69,7 @@ impl Support {
     }
 
     pub fn is_supported(&self) -> bool {
-        matches!(self, Support::Supported)
+        matches!(self, Support::Supported | Support::SupportedAs { .. })
     }
 }
 
@@ -100,5 +112,20 @@ impl Capabilities {
             Operation::Stop => &self.stop,
             Operation::Delete => &self.delete,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supported_with_a_note_is_still_supported() {
+        let stop = Support::supported_as("interrupts the current turn");
+        assert!(stop.is_supported());
+        assert!(!Support::unsupported("no").is_supported());
+        let json = serde_json::to_value(&stop).unwrap();
+        assert_eq!(json["support"], "supported_as");
+        assert_eq!(serde_json::from_value::<Support>(json).unwrap(), stop);
     }
 }

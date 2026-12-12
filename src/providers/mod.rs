@@ -87,6 +87,8 @@ pub enum StopResult {
     /// Only the current turn was stopped; the session stays open and can
     /// take the next one. Codex's stop.
     Interrupted { note: String },
+    /// Nothing was running, so nothing was stopped or interrupted.
+    NothingRunning { note: String },
 }
 
 #[derive(Debug, thiserror::Error)]

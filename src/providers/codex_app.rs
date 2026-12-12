@@ -41,6 +41,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::time::Instant;
 
 use crate::model::RuntimeState;
 
@@ -62,12 +63,17 @@ pub struct Limits {
     pub connect: Duration,
     /// Each request, `initialize` included.
     pub request: Duration,
+    /// The whole connection, from connect to close: one deadline that every
+    /// step above is also held to, so a daemon that accepts but stalls costs
+    /// at most this, however many requests an operation makes.
+    pub total: Duration,
 }
 
 impl Limits {
     pub const DEFAULT: Limits = Limits {
         connect: Duration::from_secs(2),
-        request: Duration::from_secs(5),
+        request: Duration::from_secs(3),
+        total: Duration::from_secs(3),
     };
 }
 
@@ -209,6 +215,77 @@ fn noise() -> u64 {
     x ^ (x >> 31)
 }
 
+/// 16 bytes for the upgrade's `Sec-WebSocket-Key`, from the system's
+/// random source, or from `noise` where there is none.
+fn nonce() -> [u8; 16] {
+    use std::io::Read;
+    let mut nonce = [0u8; 16];
+    let read = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut nonce));
+    if read.is_err() {
+        nonce[..8].copy_from_slice(&noise().to_le_bytes());
+        nonce[8..].copy_from_slice(&noise().to_le_bytes());
+    }
+    nonce
+}
+
+/// SHA-1 (FIPS 180-4). Only for the WebSocket handshake check below, which
+/// RFC 6455 defines with it; nothing here relies on it for secrecy.
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let mut msg = data.to_vec();
+    let bits = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bits.to_be_bytes());
+    for block in msg.chunks(64) {
+        let mut w = [0u32; 80];
+        for (i, word) in block.chunks(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let t = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = t;
+        }
+        for (x, y) in h.iter_mut().zip([a, b, c, d, e]) {
+            *x = x.wrapping_add(y);
+        }
+    }
+    let mut out = [0u8; 20];
+    for (i, x) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&x.to_be_bytes());
+    }
+    out
+}
+
+/// The `Sec-WebSocket-Accept` a server must answer `key` with (RFC 6455
+/// section 4.2.2).
+pub(crate) fn accept_for(key: &str) -> String {
+    base64(&sha1(
+        format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+    ))
+}
+
 fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
@@ -245,19 +322,22 @@ pub struct Connection<S> {
     buf: Vec<u8>,
     next_id: i64,
     limits: Limits,
+    /// When the whole connection must be done; see `Limits::total`.
+    deadline: Instant,
     /// What `initialize` answered.
     pub user_agent: Option<String>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
-    /// Upgrade `stream` to a WebSocket. Does not initialize.
-    pub(crate) async fn upgrade(mut stream: S, limits: Limits) -> Result<Self, AppServerError> {
-        let mut nonce = [0u8; 16];
-        nonce[..8].copy_from_slice(&noise().to_le_bytes());
-        nonce[8..].copy_from_slice(&noise().to_le_bytes());
-        stream
-            .write_all(upgrade_request(&base64(&nonce)).as_bytes())
-            .await?;
+    /// Upgrade `stream` to a WebSocket. Does not initialize. Requests made
+    /// on the connection end by `deadline`.
+    pub(crate) async fn upgrade(
+        mut stream: S,
+        limits: Limits,
+        deadline: Instant,
+    ) -> Result<Self, AppServerError> {
+        let key = base64(&nonce());
+        stream.write_all(upgrade_request(&key).as_bytes()).await?;
         let mut buf = Vec::new();
         let end = loop {
             if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -280,11 +360,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                 "the Codex daemon refused the WebSocket upgrade: {status}"
             )));
         }
+        // The server proves it read this upgrade, not some other one.
+        let accept = head.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("sec-websocket-accept")
+                .then(|| value.trim().to_string())
+        });
+        if accept.as_deref() != Some(accept_for(&key).as_str()) {
+            return Err(AppServerError::Protocol(
+                "the WebSocket upgrade answered with the wrong Sec-WebSocket-Accept".into(),
+            ));
+        }
         Ok(Self {
             stream,
             buf: buf[end..].to_vec(),
             next_id: 1,
             limits,
+            deadline,
             user_agent: None,
         })
     }
@@ -359,7 +452,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     pub async fn request(&mut self, method: &str, params: Value) -> Result<Value, AppServerError> {
         let id = self.next_id;
         self.next_id += 1;
-        let limit = self.limits.request;
+        let started = Instant::now();
+        let until = (started + self.limits.request).min(self.deadline);
         let call = async {
             self.send_json(&json!({ "id": id, "method": method, "params": params }))
                 .await?;
@@ -382,16 +476,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                 }
             }
         };
-        tokio::time::timeout(limit, call)
+        tokio::time::timeout_at(until, call)
             .await
             .map_err(|_| AppServerError::Timeout {
                 method: method.to_string(),
-                limit,
+                limit: until - started,
             })?
     }
 
     async fn notify(&mut self, method: &str) -> Result<(), AppServerError> {
-        self.send_json(&json!({ "method": method })).await
+        let started = Instant::now();
+        let deadline = self.deadline;
+        tokio::time::timeout_at(deadline, self.send_json(&json!({ "method": method })))
+            .await
+            .map_err(|_| AppServerError::Timeout {
+                method: method.to_string(),
+                limit: deadline.saturating_duration_since(started),
+            })?
     }
 
     /// `initialize`, then the `initialized` notification Codex's own clients
@@ -513,10 +614,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         .map(|_| ())
     }
 
-    /// Close politely. Errors are ignored: the connection is done with.
+    /// Close politely, within the connection's deadline. Errors are
+    /// ignored: the connection is done with, and dropping it closes it.
     pub async fn close(mut self) {
-        let _ = self.send(OP_CLOSE, &1000u16.to_be_bytes()).await;
-        let _ = self.stream.shutdown().await;
+        let deadline = self.deadline;
+        let _ = tokio::time::timeout_at(deadline, async {
+            let _ = self.send(OP_CLOSE, &1000u16.to_be_bytes()).await;
+            let _ = self.stream.shutdown().await;
+        })
+        .await;
     }
 }
 
@@ -548,7 +654,9 @@ fn same_path(a: &Path, b: &Path) -> bool {
 }
 
 /// Connect to `socket`, upgrade, and initialize as a client of `home`'s
-/// daemon. A missing socket, or one nobody listens on, is `NoDaemon`:
+/// daemon. Everything done on the returned connection, closing included,
+/// ends by `limits.total` from now. A missing socket, or one nobody
+/// listens on, is `NoDaemon`:
 /// the daemon starts lazily and is often absent, and agnt never starts it.
 pub async fn connect(
     socket: &Path,
@@ -556,6 +664,8 @@ pub async fn connect(
     limits: Limits,
 ) -> Result<Connection<tokio::net::UnixStream>, AppServerError> {
     use std::io::ErrorKind;
+    let started = Instant::now();
+    let deadline = started + limits.total;
     let opened = async {
         let stream = match tokio::net::UnixStream::connect(socket).await {
             Ok(stream) => stream,
@@ -567,15 +677,15 @@ pub async fn connect(
             }
             Err(e) => return Err(e.into()),
         };
-        Connection::upgrade(stream, limits).await
+        Connection::upgrade(stream, limits, deadline).await
     };
-    let mut conn =
-        tokio::time::timeout(limits.connect, opened)
-            .await
-            .map_err(|_| AppServerError::Timeout {
-                method: "connect".into(),
-                limit: limits.connect,
-            })??;
+    let until = (started + limits.connect).min(deadline);
+    let mut conn = tokio::time::timeout_at(until, opened)
+        .await
+        .map_err(|_| AppServerError::Timeout {
+            method: "connect".into(),
+            limit: until - started,
+        })??;
     conn.initialize(home).await?;
     Ok(conn)
 }
@@ -799,7 +909,89 @@ mod tests {
     const QUICK: Limits = Limits {
         connect: Duration::from_millis(500),
         request: Duration::from_millis(300),
+        total: Duration::from_millis(800),
     };
+
+    fn soon() -> Instant {
+        Instant::now() + QUICK.total
+    }
+
+    /// Read a hand-made client's upgrade request and answer it, with the
+    /// right `Sec-WebSocket-Accept` unless `accept` overrides it.
+    async fn answer_upgrade(server: &mut tokio::io::DuplexStream, accept: Option<&str>) {
+        let mut buf = vec![0u8; 4096];
+        let n = server.read(&mut buf).await.unwrap();
+        let request = String::from_utf8_lossy(&buf[..n]).to_string();
+        assert!(request.starts_with("GET /rpc HTTP/1.1"), "{request}");
+        let key = request
+            .lines()
+            .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: "))
+            .unwrap()
+            .trim()
+            .to_string();
+        let accept = accept.map(str::to_string).unwrap_or_else(|| accept_for(&key));
+        let reply = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        server.write_all(reply.as_bytes()).await.unwrap();
+    }
+
+    #[test]
+    fn sha1_and_the_accept_key_match_their_standards() {
+        let hex = |b: [u8; 20]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        // FIPS 180 examples.
+        assert_eq!(hex(sha1(b"abc")), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(hex(sha1(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(
+            hex(sha1(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+        // RFC 6455 section 1.3.
+        assert_eq!(
+            accept_for("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[test]
+    fn each_upgrade_uses_a_fresh_key() {
+        assert_ne!(nonce(), nonce());
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_with_the_wrong_accept_is_refused() {
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move {
+            answer_upgrade(&mut server, Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")).await;
+            server
+        });
+        let err = Connection::upgrade(client, QUICK, soon()).await.err().unwrap();
+        assert!(
+            matches!(err, AppServerError::Protocol(ref m) if m.contains("Accept")),
+            "{err}"
+        );
+        drop(task.await);
+    }
+
+    /// One deadline for the whole connection: a daemon that answers every
+    /// page slowly, each within the per-request limit, still cannot hold an
+    /// operation past `total`.
+    // Multi-threaded: the fake's script blocks its worker while it waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_whole_connection_shares_one_deadline() {
+        let home = home();
+        let fake = daemon(home.path(), |req| {
+            std::thread::sleep(Duration::from_millis(150));
+            vec![json!({"id": req["id"], "result": {"data": ["x"], "nextCursor": "x"}})]
+        });
+        let started = std::time::Instant::now();
+        let mut conn = connect(&fake.socket, home.path(), QUICK).await.unwrap();
+        let err = conn.loaded_threads().await.unwrap_err();
+        assert!(matches!(err, AppServerError::Timeout { .. }), "{err}");
+        conn.close().await;
+        let took = started.elapsed();
+        assert!(took < QUICK.total + Duration::from_millis(400), "{took:?}");
+    }
 
     fn method(v: &Value) -> &str {
         v.get("method").and_then(Value::as_str).unwrap_or_default()
@@ -1107,15 +1299,8 @@ mod tests {
         // Hand-written frames, since tungstenite will not fragment on request.
         let (client, mut server) = tokio::io::duplex(64 * 1024);
         let server_task = tokio::spawn(async move {
+            answer_upgrade(&mut server, None).await;
             let mut buf = vec![0u8; 4096];
-            let n = server.read(&mut buf).await.unwrap();
-            assert!(String::from_utf8_lossy(&buf[..n]).starts_with("GET /rpc HTTP/1.1"));
-            server
-                .write_all(
-                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
-                )
-                .await
-                .unwrap();
             // Wait for the request, then answer in two fragments around a ping.
             let n = server.read(&mut buf).await.unwrap();
             let (req, _) = decode_frame(&buf[..n]).unwrap().unwrap();
@@ -1133,7 +1318,7 @@ mod tests {
             let (pong, _) = decode_frame(&buf[..n]).unwrap().unwrap();
             assert_eq!((pong.opcode, pong.payload), (OP_PONG, b"p".to_vec()));
         });
-        let mut conn = Connection::upgrade(client, QUICK).await.unwrap();
+        let mut conn = Connection::upgrade(client, QUICK, soon()).await.unwrap();
         let reply = conn.request("x", json!({})).await.unwrap();
         assert_eq!(reply, json!({"ok": true}));
         server_task.await.unwrap();

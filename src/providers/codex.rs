@@ -78,6 +78,11 @@ pub const BINARY: &str = "codex";
 pub const NOT_IN_DAEMON_REASON: &str = "this thread is not running in the Codex daemon, so there is nothing to attach to; \
      if it runs in another terminal, switch there, otherwise resume it";
 
+/// What observe, attach and stop mean for Codex, as `agnt doctor` says it.
+pub const OBSERVE_NOTE: &str = "through the Codex daemon; sessions it does not run stay Unknown";
+pub const ATTACH_NOTE: &str = "only while the Codex daemon runs the session";
+pub const STOP_NOTE: &str = "interrupts the current turn; the session stays open";
+
 /// Why stop cannot act on a thread the daemon does not hold.
 pub const STOP_NOT_IN_DAEMON_REASON: &str =
     "this thread is not running in the Codex daemon; interrupt it in the terminal it runs in";
@@ -476,12 +481,12 @@ impl Adapter for CodexAdapter {
         // stop refuse with a reason.
         Capabilities {
             discover: Support::Supported,
-            observe: Support::Supported,
+            observe: Support::supported_as(OBSERVE_NOTE),
             preview: Support::unsupported(PREVIEW_REASON),
             start: Support::Supported,
-            attach: Support::Supported,
+            attach: Support::supported_as(ATTACH_NOTE),
             resume: Support::Supported,
-            stop: Support::Supported,
+            stop: Support::supported_as(STOP_NOTE),
             delete: Support::Supported,
         }
     }
@@ -636,8 +641,8 @@ impl Adapter for CodexAdapter {
         };
         let Some(turn) = turn else {
             conn.close().await;
-            return Ok(StopResult::Interrupted {
-                note: "no turn was running, so nothing was interrupted; the session stays open".into(),
+            return Ok(StopResult::NothingRunning {
+                note: "no turn is running in the Codex daemon; the session stays open".into(),
             });
         };
         let result = match conn.interrupt(id, &turn).await {
@@ -985,6 +990,9 @@ mod tests {
         assert!(caps.attach.is_supported());
         assert!(caps.resume.is_supported());
         assert!(caps.stop.is_supported());
+        // What stop means for Codex is said wherever capabilities are shown.
+        assert_eq!(caps.stop, Support::supported_as(STOP_NOTE));
+        assert!(STOP_NOTE.contains("interrupts the current turn"));
         assert!(caps.delete.is_supported());
         assert!(!caps.preview.is_supported());
 
@@ -1009,6 +1017,7 @@ mod tests {
     const QUICK: Limits = Limits {
         connect: Duration::from_millis(500),
         request: Duration::from_millis(500),
+        total: Duration::from_millis(800),
     };
 
     /// A daemon holding LIVE (running turn "turn-7"), WAITING (on approval)
@@ -1219,10 +1228,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let fake = codex_daemon(home.path(), true);
         let result = adapter(home.path()).stop(&key(IDLE)).await.unwrap();
-        assert!(
-            matches!(&result, StopResult::Interrupted { note } if note.contains("nothing")),
-            "{result:?}"
-        );
+        assert!(matches!(&result, StopResult::NothingRunning { .. }), "{result:?}");
         assert!(!fake.methods().contains(&"turn/interrupt".to_string()));
     }
 
@@ -1242,6 +1248,18 @@ mod tests {
         let fake = codex_daemon(home.path(), true);
         assert!(a.stop(&key(HISTORY)).await.unwrap_err().is_unsupported());
         assert!(!fake.methods().contains(&"turn/interrupt".to_string()));
+    }
+
+    /// A daemon that accepts but never answers costs attach at most the
+    /// connection's one deadline, and attach then refuses.
+    #[tokio::test]
+    async fn a_stalled_daemon_cannot_hold_attach_past_the_deadline() {
+        let home = tempfile::tempdir().unwrap();
+        let _fake = fake::serve(home.path(), home.path(), Arc::new(|_: &Value| vec![]));
+        let started = std::time::Instant::now();
+        let err = adapter(home.path()).attach(&key(LIVE)).await.unwrap_err();
+        assert!(matches!(err, AdapterError::Timeout { .. }), "{err}");
+        assert!(started.elapsed() < QUICK.total + Duration::from_millis(300));
     }
 
     #[test]

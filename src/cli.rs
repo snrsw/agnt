@@ -180,7 +180,11 @@ async fn run_command(paths: Paths, cmd: Command) -> anyhow::Result<ExitCode> {
                     Ok(ExitCode::SUCCESS)
                 }
                 Ok(providers::StopResult::Interrupted { note }) => {
-                    println!("current turn stopped: {key}: {note}");
+                    println!("current turn interrupted: {key}: {note}");
+                    Ok(ExitCode::SUCCESS)
+                }
+                Ok(providers::StopResult::NothingRunning { note }) => {
+                    println!("nothing to interrupt: {key}: {note}");
                     Ok(ExitCode::SUCCESS)
                 }
                 Err(e) => unsupported_or_fail(e),
@@ -531,6 +535,9 @@ async fn doctor(paths: &Paths) -> anyhow::Result<ExitCode> {
         for op in Operation::ALL {
             match caps.get(op) {
                 crate::model::Support::Supported => println!("  {:<9} supported", op.as_str()),
+                crate::model::Support::SupportedAs { note } => {
+                    println!("  {:<9} supported ({note})", op.as_str())
+                }
                 crate::model::Support::Unsupported { reason } => {
                     println!("  {:<9} unsupported: {reason}", op.as_str())
                 }

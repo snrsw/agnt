@@ -61,6 +61,12 @@ pub enum AppEvent {
         key: SessionKey,
         result: Result<(), AdapterError>,
     },
+    /// What `attach` or `resume` returned for `key`, asked off the event
+    /// loop so the list keeps drawing while the provider is asked.
+    Planned {
+        key: SessionKey,
+        result: Result<AttachPlan, AdapterError>,
+    },
     /// The embedded shell wrote to its screen. Carries nothing: the screen
     /// itself lives behind the shell's own lock, and this only says "redraw".
     ShellDrew,
@@ -280,6 +286,9 @@ pub enum Effect {
     /// Give the terminal to a command, then refresh. Used when a provider can
     /// only start interactively.
     RunPlan(Box<AttachPlan>),
+    /// Give the terminal to an attach or resume plan the provider returned,
+    /// then refresh.
+    HandOver(Box<AttachPlan>),
     /// Read these directories of live sessions with git.
     ReadWorkspaces(Vec<PathBuf>),
     /// Tell the terminal that sessions have started waiting on the user.
@@ -408,6 +417,8 @@ pub struct App {
     pub list_hits: std::cell::RefCell<Vec<RowHit>>,
     /// Why the shell could not be started, if it could not.
     pub notice: Option<String>,
+    /// The session an attach or resume is being prepared for.
+    opening: Option<SessionKey>,
     /// When the last key of a run of Backspace / Delete presses that began by
     /// erasing prompt text landed. Holding the key down repeats it, and the
     /// repeats must not spill over into deleting the selected session once
@@ -495,6 +506,7 @@ impl App {
             last_cwd_poll: None,
             list_hits: Default::default(),
             notice: None,
+            opening: None,
             erase_run: None,
             workspaces: Workspaces::default(),
             approvals: Vec::new(),
@@ -1831,6 +1843,18 @@ impl App {
         }]
     }
 
+    /// Claim the one attach-or-resume slot for `key`. False, with a note,
+    /// while another is being prepared.
+    pub fn begin_opening(&mut self, key: &SessionKey) -> bool {
+        if let Some(other) = &self.opening {
+            self.notice = Some(format!("still opening {}", other.qualified()));
+            return false;
+        }
+        self.opening = Some(key.clone());
+        self.notice = Some(format!("opening {}", key.qualified()));
+        true
+    }
+
     /// Apply an event and return any work it asks the event loop to do.
     /// A provider that starts interactively needs the terminal, which only the
     /// loop owns, so that comes back as an effect rather than being applied.
@@ -1843,6 +1867,19 @@ impl App {
             let plan = plan.clone();
             self.mode = Mode::Normal;
             return vec![Effect::RunPlan(Box::new(plan))];
+        }
+        if let AppEvent::Planned { key, result } = event {
+            if self.opening.as_ref() == Some(&key) {
+                self.opening = None;
+                self.notice = None;
+            }
+            return match result {
+                Ok(plan) => vec![Effect::HandOver(Box::new(plan))],
+                Err(e) => {
+                    self.mode = Mode::Message(e.to_string());
+                    Vec::new()
+                }
+            };
         }
         // A background start only says the session was asked for; its state
         // comes from the provider, so ask straight away.
@@ -1901,6 +1938,8 @@ impl App {
                 }
             }
             AppEvent::Observed { keys, result } => self.apply_observed(keys, result),
+            // `absorb` takes these, since a plan becomes a hand-off effect.
+            AppEvent::Planned { .. } => {}
             AppEvent::RefreshDone => {
                 let announced = !self.refresh_quiet;
                 self.deleted_during_refresh.clear();
@@ -2342,39 +2381,46 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
                         Effect::Resume(key) => (key, false),
                         _ => unreachable!("outer pattern admits only these two"),
                     };
-                    app.forget_waiting(&key);
-                    let Some(adapter) = adapter_for(&adapters, key.provider) else {
+                    if adapter_for(&adapters, key.provider).is_none() {
                         app.mode = Mode::Message(format!("no adapter for {}", key.provider.label()));
                         continue;
-                    };
-                    let plan = if attaching {
-                        adapter.attach(&key).await
-                    } else {
-                        adapter.resume(&key, &app.session_cwd(&key)).await
-                    };
-                    match plan {
-                        Ok(plan) => {
-                            if !plan.note.is_empty() {
-                                app.mode = Mode::Message(plan.note.clone());
-                            }
-                            let status = hand_over(&mut app, &mut guard, &gate, &plan, &approvals_open).await;
-                            app.mode = match status {
-                                Ok(s) if s.success() => {
-                                    Mode::Message("Back in the list. Refreshing state.".into())
-                                }
-                                Ok(s) => Mode::Message(format!(
-                                    "{} exited with {s}. Refreshing state.",
-                                    plan.program.display()
-                                )),
-                                Err(e) => Mode::Message(format!("could not run it: {e}")),
-                            };
-                            // The session may have changed or committed
-                            // files meanwhile: read them all again.
-                            app.workspaces.expire();
-                            spawn_refresh(&mut app, &adapters, ev_tx.clone());
-                        }
-                        Err(e) => app.mode = Mode::Message(e.to_string()),
                     }
+                    // One at a time: a second Enter while the first is
+                    // still being checked must not open the session twice.
+                    if !app.begin_opening(&key) {
+                        continue;
+                    }
+                    app.forget_waiting(&key);
+                    // Off the loop: attach may ask the provider first (Claude's
+                    // listing, the Codex daemon), and the list keeps drawing
+                    // meanwhile. The hand-off follows when the plan arrives.
+                    let cwd = app.session_cwd(&key);
+                    spawn_adapter_call(&adapters, key.provider, &ev_tx, move |a| async move {
+                        let result = if attaching {
+                            a.attach(&key).await
+                        } else {
+                            a.resume(&key, &cwd).await
+                        };
+                        AppEvent::Planned { key, result }
+                    });
+                }
+                Effect::HandOver(plan) => {
+                    if !plan.note.is_empty() {
+                        app.mode = Mode::Message(plan.note.clone());
+                    }
+                    let status = hand_over(&mut app, &mut guard, &gate, &plan, &approvals_open).await;
+                    app.mode = match status {
+                        Ok(s) if s.success() => Mode::Message("Back in the list. Refreshing state.".into()),
+                        Ok(s) => Mode::Message(format!(
+                            "{} exited with {s}. Refreshing state.",
+                            plan.program.display()
+                        )),
+                        Err(e) => Mode::Message(format!("could not run it: {e}")),
+                    };
+                    // The session may have changed or committed
+                    // files meanwhile: read them all again.
+                    app.workspaces.expire();
+                    spawn_refresh(&mut app, &adapters, ev_tx.clone());
                 }
                 Effect::Delete(key) => {
                     spawn_adapter_call(&adapters, key.provider, &ev_tx, |a| async move {
@@ -2521,6 +2567,41 @@ mod tests {
             Ok(vec![observed("z", RuntimeState::Idle)]),
         );
         assert_eq!(app.sessions.len(), 2);
+    }
+
+    /// Attach and resume are asked off the event loop: the plan arrives as
+    /// an event and only then becomes a hand-off, so a slow provider check
+    /// never freezes the list. One is prepared at a time.
+    #[test]
+    fn a_plan_arrives_as_an_event_and_becomes_the_hand_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session(Provider::Codex, "a", RuntimeState::Idle)]);
+        let k = SessionKey::new(Provider::Codex, "a");
+        assert!(app.begin_opening(&k));
+        assert!(!app.begin_opening(&k), "a second Enter does not open it twice");
+
+        let plan = AttachPlan {
+            program: "/usr/bin/codex".into(),
+            args: vec!["resume".into(), "a".into()],
+            cwd: None,
+            note: "rejoining".into(),
+        };
+        let effects = app.absorb(AppEvent::Planned {
+            key: k.clone(),
+            result: Ok(plan.clone()),
+        });
+        assert!(matches!(effects.as_slice(), [Effect::HandOver(p)] if **p == plan));
+        assert!(app.begin_opening(&k), "the slot is free again");
+
+        let effects = app.absorb(AppEvent::Planned {
+            key: k,
+            result: Err(AdapterError::Timeout {
+                command: "codex daemon connect".into(),
+                timeout_ms: 3000,
+            }),
+        });
+        assert!(effects.is_empty());
+        assert!(matches!(&app.mode, Mode::Message(m) if m.contains("timed out")));
     }
 
     #[test]
