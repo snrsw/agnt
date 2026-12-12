@@ -1,7 +1,7 @@
 # ADR-0001: agnt's basic structure and the division of responsibility for running sessions
 
 - Date: 2026-09-13
-- Status: **Proposed**
+- Status: **Accepted** (2026-12-12). Codex's App Server parts stay open; see §7
 - Subject: a TUI that manages local Claude Code and Codex sessions
 - Related document: the design doc, which is not kept in this repository
 
@@ -14,11 +14,13 @@ The tool's name is settled: **agnt**. This ADR records the architecture proposed
 | Name: agnt | Settled |
 | A small TUI used from Ghostty | User requirement |
 | Managing Claude Code and Codex together | User requirement |
-| Rust, no SQLite in the first version | Proposed on the basis of the conversation |
-| Work keeps running after returning to the list | Design goal |
-| tmux is not a required dependency | The option to test first |
-| Attaching to and leaving the official CLI screen | Awaiting testing, mainly on the Codex side |
-| Work keeps running after the managing TUI or Ghostty exits | Undecided whether the first version guarantees this |
+| Rust, no SQLite in the first version | Adopted |
+| Work keeps running after returning to the list | Met for Claude (its background service); Codex is handed the terminal |
+| tmux is not a required dependency | Adopted: agnt runs without tmux |
+| Attaching to and leaving the official CLI screen | Works for Claude (`claude attach`, `Ctrl+Z` back); unsupported for Codex (#35) |
+| Work keeps running after the managing TUI or Ghostty exits | Met for Claude: quitting agnt stops no session |
+
+The right-hand column was updated at acceptance; §7 records how each item was settled.
 
 ## 2. Background and decision criteria
 
@@ -69,6 +71,8 @@ For Codex, the App Server's history retrieval and state notifications take prior
 
 The first version builds both adapters into the same binary rather than creating a dynamic plugin mechanism. [Codex App Server](https://learn.chatgpt.com/docs/app-server)
 
+**Amended: Codex is read from its history files, not the App Server.** Codex has no scriptable listing, and the App Server protocol has not been validated. So the Codex adapter reads rollout files under `~/.codex/sessions` read-only (the last 30 days), every Codex row's execution state is Unknown, and observe, attach, and stop report Unsupported. Using the App Server is tracked in #35.
+
 ### D4. Prefer official integration without tmux; decide the runtime by testing
 
 The preferred option leaves execution to Claude's background service and a local Codex App Server, and makes agnt a client that operates and observes. No custom daemon or PTY implementation is introduced at this stage.
@@ -113,6 +117,8 @@ Full history deletion is not offered in the first version. Whether this satisfie
 
 Claude's `rm` affects worktrees, and Codex's `delete` deletes conversation history. A single shared delete key does not call both uniformly. [Claude's management operations](https://code.claude.com/docs/en/agent-view), [Codex CLI](https://learn.chatgpt.com/docs/developer-commands?surface=cli)
 
+**Superseded: delete removes the session through the provider's CLI.** A real delete was requested, so `Delete` then `Enter` deletes through `claude rm` (after `claude stop` for a running session) or `codex delete`, after agnt's own confirmation, and agnt forgets its record only after the provider confirms. The provider's own refusals are never overridden. Hiding stays a separate operation (`agnt hide` / `agnt restore`) and never stops a process. See "Deleting a session from agnt" in decisions.md.
+
 ### D7. Separate external I/O from drawing the list
 
 The list draws from memory or the cache first, then updates provider information and GitHub information asynchronously. A GitHub outage or a slow CLI never blocks a keystroke.
@@ -154,4 +160,14 @@ No custom LLM summarization is introduced. Titles and short existing previews ar
 4. Confirm the initial specification that "delete means hide from the list".
 5. Update this ADR to match the implementation that was adopted.
 
-This document is a design record. It does not indicate that agnt has been implemented or validated on a real machine.
+## 7. Outcome at acceptance (2026-12-12)
+
+| Condition | Outcome |
+| --- | --- |
+| 1. Validation | Claude's round trip (start with `claude --bg`, work, `claude attach`, `Ctrl+Z` back, reattach) is what agnt ships and documents. Versions in use at acceptance: Claude Code 2.1.337, Codex CLI 0.174.0, macOS (Darwin 25.3), agnt 0.0.7. No separate validation log is kept; the earlier notes left the repository in 23c6c9f. Codex's App Server was not validated, which is why its live operations are unsupported (#35) |
+| 2. Runtime and exit | D4's preferred option, for Claude: sessions run in Claude's background service and agnt is a client, so quitting agnt stops none of them. Codex is handed the terminal and its session ends with it. The only pty agnt owns is the prompt's shell (D4 amendment) |
+| 3. Discovery scope | Claude: what `claude agents --json` lists, plus `--all` for completed background sessions; ordinary sessions Claude does not list are not discovered. Codex: rollout files from the last 30 days. Stopped sessions and history are folded away by default |
+| 4. "Delete means hide" | Not kept. Superseded by a real delete through each provider's CLI (D6 amendment); hiding remains separate |
+| 5. Match the implementation | This revision: the amendments to D3, D4, and D6, and the table in §1 |
+
+What remains open is recorded as issues rather than as conditions on this ADR: the Codex App Server (#35).
