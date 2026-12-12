@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.0.7](https://github.com/snrsw/agnt/compare/0.0.6...0.0.7) - 2026-12-11
+
+### Other Changes
+- 🐛 Take pastes whole, let Ctrl+C clear first, select rows with the mouse by @snrsw in https://github.com/snrsw/agnt/pull/23
+- ♻️ Delete with Delete → Enter, drop the Ctrl+X row menu by @snrsw in https://github.com/snrsw/agnt/pull/25
+- 🐛(resume): run resume in the session's own directory by @snrsw in https://github.com/snrsw/agnt/pull/26
+- 🐛(delete): stop a held Backspace or an empty answer from deleting a session by @snrsw in https://github.com/snrsw/agnt/pull/27
+- ✨(refresh): keep the list and conversation current without Ctrl+R by @snrsw in https://github.com/snrsw/agnt/pull/28
+- ✨(list): show each live session's branch and uncommitted work by @snrsw in https://github.com/snrsw/agnt/pull/29
+- ✨(list): tell the terminal when a session starts waiting on you by @snrsw in https://github.com/snrsw/agnt/pull/30
+- ✨(list): answer a session's permission request from the list by @snrsw in https://github.com/snrsw/agnt/pull/31
+- ✨(hook): add and remove the permission hook with agnt hook install / uninstall by @snrsw in https://github.com/snrsw/agnt/pull/32
+
 ## [0.0.6](https://github.com/snrsw/agnt/compare/0.0.5...0.0.6) - 2026-12-05
 
 ### Other Changes
