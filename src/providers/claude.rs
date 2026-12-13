@@ -56,8 +56,11 @@ const START_TIMEOUT: Duration = Duration::from_secs(120);
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentEntry {
-    /// Short handle taken by `attach`, `logs`, `stop`, and `rm`.
-    pub id: String,
+    /// Short handle taken by `attach`, `logs`, `stop`, and `rm`. Only
+    /// background jobs have one: an interactive session running in its own
+    /// terminal is listed (as `kind: "interactive"`) without it.
+    #[serde(default)]
+    pub id: Option<String>,
     /// Conversation UUID. Absent on older versions, where `id` is the identity.
     #[serde(default)]
     pub session_id: Option<String>,
@@ -79,9 +82,10 @@ pub struct AgentEntry {
 }
 
 impl AgentEntry {
-    /// The conversation's permanent identity.
+    /// The conversation's permanent identity. Empty only for an entry with
+    /// neither field, which `parse_entries` drops.
     pub fn native_id(&self) -> &str {
-        self.session_id.as_deref().unwrap_or(&self.id)
+        self.session_id.as_deref().or(self.id.as_deref()).unwrap_or("")
     }
 
     fn started(&self) -> Option<DateTime<Utc>> {
@@ -96,13 +100,19 @@ impl AgentEntry {
     /// WaitingInput because the JSON does not separate an approval request
     /// from a question; both sort and group together, so the distinction does
     /// not change the list.
+    ///
+    /// An interactive session has no `state`, only the process `status`:
+    /// `busy` is a turn in progress and `idle` a finished one. Anything else
+    /// stays Unknown rather than being guessed.
     pub fn runtime_state(&self, live: bool) -> RuntimeState {
-        match self.state.as_deref() {
-            Some("working") => RuntimeState::Running,
-            Some("blocked") => RuntimeState::WaitingInput,
-            Some("done") if live => RuntimeState::Idle,
-            Some("done") => RuntimeState::Stopped,
-            Some("error") | Some("failed") => RuntimeState::Error,
+        match (self.state.as_deref(), self.status.as_deref()) {
+            (Some("working"), _) => RuntimeState::Running,
+            (Some("blocked"), _) => RuntimeState::WaitingInput,
+            (Some("done"), _) if live => RuntimeState::Idle,
+            (Some("done"), _) => RuntimeState::Stopped,
+            (Some("error") | Some("failed"), _) => RuntimeState::Error,
+            (None, Some("busy")) if live => RuntimeState::Running,
+            (None, Some("idle")) if live => RuntimeState::Idle,
             _ => RuntimeState::Unknown,
         }
     }
@@ -133,9 +143,7 @@ impl AgentEntry {
         s.last_activity_at = self.started();
         s.runtime = Runtime {
             state: self.runtime_state(live),
-            handle: Some(RuntimeHandle::ClaudeJob {
-                job_id: self.id.clone(),
-            }),
+            handle: self.id.clone().map(|job_id| RuntimeHandle::ClaudeJob { job_id }),
             evidence: self.evidence(live),
             observed_at: Some(Utc::now()),
             last_known_state: None,
@@ -188,7 +196,7 @@ impl ClaudeAdapter {
     /// than derived from the UUID, so a change in how Claude shortens IDs
     /// cannot send an operation to the wrong session.
     async fn job_id_for(&self, key: &SessionKey, operation: Operation) -> Result<String, AdapterError> {
-        Ok(self.entry_for(key, operation).await?.id)
+        job_id_of(self.entry_for(key, operation).await?, operation)
     }
 
     async fn entry_for(&self, key: &SessionKey, operation: Operation) -> Result<AgentEntry, AdapterError> {
@@ -207,18 +215,50 @@ impl ClaudeAdapter {
     }
 }
 
+/// Why an operation that needs a background job's handle is refused for an
+/// interactive session. Resuming it instead would run the conversation twice.
+pub const INTERACTIVE_REASON: &str =
+    "this session runs interactively in its own terminal, not as a background job; switch to that terminal";
+
+/// Why resume is refused for a session running interactively elsewhere.
+pub const RESUME_INTERACTIVE_REASON: &str =
+    "this session is running interactively in another terminal; resuming it here would run it twice";
+
+/// True when the active listing shows `session_id` as an interactive
+/// session, one with no background job handle.
+fn running_interactively(active: &[AgentEntry], session_id: &str) -> bool {
+    active
+        .iter()
+        .any(|e| e.id.is_none() && e.native_id() == session_id)
+}
+
+/// The job handle an operation needs, or why there is none.
+fn job_id_of(entry: AgentEntry, operation: Operation) -> Result<String, AdapterError> {
+    entry.id.ok_or(AdapterError::Unsupported {
+        provider: Provider::Claude,
+        operation,
+        reason: INTERACTIVE_REASON.into(),
+    })
+}
+
 /// Parse `claude agents --json`. An empty body is an empty list, not an error.
+/// An entry with neither a job handle nor a session ID names nothing agnt can
+/// show, so it is dropped rather than failing the whole listing.
 pub fn parse_entries(stdout: &[u8]) -> Result<Vec<AgentEntry>, AdapterError> {
     let text = String::from_utf8_lossy(stdout);
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
-    serde_json::from_str(trimmed).map_err(|e| AdapterError::CliFailed {
+    let entries: Vec<AgentEntry> = serde_json::from_str(trimmed).map_err(|e| AdapterError::CliFailed {
         command: "claude agents --json".into(),
         status: "unparsable output".into(),
         stderr: e.to_string(),
-    })
+    })?;
+    Ok(entries
+        .into_iter()
+        .filter(|e| !e.native_id().is_empty())
+        .collect())
 }
 
 /// Merge the active listing and the full listing into one set of sessions.
@@ -346,7 +386,7 @@ impl Adapter for ClaudeAdapter {
             .ok()
             .and_then(|es| {
                 es.into_iter()
-                    .find(|e| e.id == job_id)
+                    .find(|e| e.id.as_deref() == Some(job_id.as_str()))
                     .map(|e| e.native_id().to_string())
             })
             .unwrap_or_else(|| job_id.clone());
@@ -370,6 +410,18 @@ impl Adapter for ClaudeAdapter {
 
     async fn resume(&self, key: &SessionKey, cwd: &Path) -> Result<AttachPlan, AdapterError> {
         let bin = self.bin(Operation::Resume)?;
+        // An interactive session still running in its own terminal would run
+        // twice. A listing that fails says nothing either way, so resume is
+        // allowed then, as it was before interactive sessions were listed.
+        if let Ok(active) = self.list(false).await
+            && running_interactively(&active, &key.native_session_id)
+        {
+            return Err(AdapterError::Unsupported {
+                provider: Provider::Claude,
+                operation: Operation::Resume,
+                reason: RESUME_INTERACTIVE_REASON.into(),
+            });
+        }
         Ok(AttachPlan {
             program: bin.to_path_buf(),
             args: vec!["--resume".into(), key.native_session_id.clone()],
@@ -392,11 +444,16 @@ impl Adapter for ClaudeAdapter {
     /// passes the flags that override the refusal; Claude's message is shown.
     async fn delete(&self, key: &SessionKey) -> Result<(), AdapterError> {
         let bin = self.bin(Operation::Delete)?;
-        let entry = self.entry_for(key, Operation::Delete).await?;
-        if self.list(false).await?.iter().any(|e| e.id == entry.id) {
-            run(bin, &["stop", &entry.id], None, STOP_TIMEOUT).await?;
+        let job_id = job_id_of(self.entry_for(key, Operation::Delete).await?, Operation::Delete)?;
+        if self
+            .list(false)
+            .await?
+            .iter()
+            .any(|e| e.id.as_deref() == Some(job_id.as_str()))
+        {
+            run(bin, &["stop", &job_id], None, STOP_TIMEOUT).await?;
         }
-        run(bin, &["rm", &entry.id], None, DELETE_TIMEOUT).await?;
+        run(bin, &["rm", &job_id], None, DELETE_TIMEOUT).await?;
         Ok(())
     }
 }
@@ -435,10 +492,77 @@ mod tests {
     fn parses_the_real_json_shape() {
         let es = entries(SAMPLE);
         assert_eq!(es.len(), 3);
-        assert_eq!(es[0].id, "5175105c");
+        assert_eq!(es[0].id.as_deref(), Some("5175105c"));
         assert_eq!(es[0].native_id(), "5175105c-ec25-4624-a2f9-9addbe8d6ec3");
         assert_eq!(es[1].pid, Some(3676));
         assert_eq!(es[2].name.as_deref(), Some("clock in"));
+    }
+
+    /// Captured from `claude agents --json` on 2026-12-13, CLI 2.1.337: an
+    /// interactive session is listed without `id` or `state`.
+    const WITH_INTERACTIVE: &str = r#"[
+      {"pid":5120,"cwd":"/Users/me/src/agnt","kind":"interactive","startedAt":1789561225410,
+       "sessionId":"7c0e5c1a-1111-4222-8333-944455556666","name":"triage","status":"busy"},
+      {"pid":3676,"id":"3f6a6553","cwd":"/Users/me/src/agnt","kind":"background","startedAt":1789285723075,
+       "sessionId":"3f6a6553-7021-4f78-b4fc-5803a9340fe9","name":"rust scaffolding","status":"busy","state":"working"},
+      {"pid":1,"kind":"interactive","status":"busy"}
+    ]"#;
+
+    #[test]
+    fn an_interactive_session_does_not_break_the_listing() {
+        let es = entries(WITH_INTERACTIVE);
+        // The entry with no identity at all is dropped; the rest are kept.
+        assert_eq!(es.len(), 2);
+        assert_eq!(es[0].id, None);
+        assert_eq!(es[0].native_id(), "7c0e5c1a-1111-4222-8333-944455556666");
+        let sessions = merge_listings(&es, &es);
+        let interactive = sessions
+            .iter()
+            .find(|s| s.key.native_session_id.starts_with("7c0e5c1a"))
+            .unwrap();
+        assert_eq!(interactive.runtime.state, RuntimeState::Running);
+        assert_eq!(interactive.runtime.handle, None);
+        let job = sessions
+            .iter()
+            .find(|s| s.key.native_session_id.starts_with("3f6a6553"))
+            .unwrap();
+        assert!(job.runtime.handle.is_some());
+    }
+
+    #[test]
+    fn an_interactive_status_maps_only_while_listed_active() {
+        let mut e = entries(WITH_INTERACTIVE).remove(0);
+        assert_eq!(e.runtime_state(true), RuntimeState::Running);
+        e.status = Some("idle".into());
+        assert_eq!(e.runtime_state(true), RuntimeState::Idle);
+        assert_eq!(e.runtime_state(false), RuntimeState::Unknown);
+        e.status = Some("something-new".into());
+        assert_eq!(e.runtime_state(true), RuntimeState::Unknown);
+    }
+
+    #[test]
+    fn resume_is_refused_only_for_a_session_running_interactively() {
+        let active = entries(WITH_INTERACTIVE);
+        assert!(running_interactively(
+            &active,
+            "7c0e5c1a-1111-4222-8333-944455556666"
+        ));
+        // A background job is attached, not guarded here; an absent one is free.
+        assert!(!running_interactively(
+            &active,
+            "3f6a6553-7021-4f78-b4fc-5803a9340fe9"
+        ));
+        assert!(!running_interactively(&active, "not-listed"));
+    }
+
+    #[test]
+    fn an_interactive_session_has_no_job_handle_to_operate_on() {
+        let e = entries(WITH_INTERACTIVE).remove(0);
+        for op in [Operation::Attach, Operation::Stop, Operation::Delete] {
+            let err = job_id_of(e.clone(), op).unwrap_err();
+            assert!(err.is_unsupported());
+            assert!(err.to_string().contains("interactively"), "{err}");
+        }
     }
 
     #[test]

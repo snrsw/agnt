@@ -12,6 +12,7 @@
 //! - `storage`: metadata, cache, locking, schema
 //! - `git` / `github`: cwd git info and link enrichment
 //! - `workspace`: what git last said about live directories
+//! - `inferred`: pull requests `gh` suggests for live sessions' branches
 //! - `approval`: permission prompts answered from the list, through a hook
 //! - `hook_setup`: adding that hook to the tools' settings and taking it out
 
@@ -21,6 +22,7 @@ pub mod cli;
 pub mod git;
 pub mod github;
 pub mod hook_setup;
+pub mod inferred;
 pub mod model;
 pub mod providers;
 pub mod shell;
