@@ -34,7 +34,7 @@ All operations go through the official `claude` CLI.[^claude-rs]
 
 # Interactive sessions
 
-`claude agents --json` also lists sessions running interactively in their own terminal (`kind: "interactive"`). They have a conversation UUID but no job ID and no `state`, only the process `status`.[^claude-rs] agnt shows them as rows: `busy` is Running and `idle` is Idle while listed as active; any other status stays Unknown. With no job ID there is nothing for `claude attach`, `stop`, or `rm` to act on, so those are refused with the reason "switch to that terminal". agnt never resumes one instead, which would run the conversation twice. An entry with neither ID is skipped, and no entry can fail the whole listing.
+`claude agents --json` also lists sessions running interactively in their own terminal (`kind: "interactive"`). They have a conversation UUID but no job ID and no `state`, only the process `status`.[^claude-rs] agnt shows them as rows: `busy` is Running and `idle` is Idle while listed as active; any other status stays Unknown. With no job ID there is nothing for `claude attach`, `stop`, or `rm` to act on, so those are refused with the reason "switch to that terminal". agnt never resumes one instead, and `resume` itself refuses a session the active listing shows running interactively, since that would run the conversation twice. An entry with neither ID is skipped, and no entry can fail the whole listing.
 
 # Execution model
 

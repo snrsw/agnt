@@ -1,7 +1,7 @@
 # Update Log
 
 ## 2026-12-13
-* **Update**: [Claude Code](/providers/claude-code.md) now describes interactive sessions. Claude Code 2.1.337 lists them in `claude agents --json` without a job ID, and that one entry made agnt reject the whole Claude listing. They now show as rows (`busy` Running, `idle` Idle), and attach, stop, and delete are refused for them with a reason instead of resuming.
+* **Update**: [Claude Code](/providers/claude-code.md) now describes interactive sessions. Claude Code 2.1.337 lists them in `claude agents --json` without a job ID, and that one entry made agnt reject the whole Claude listing. They now show as rows (`busy` Running, `idle` Idle), and attach, stop, and delete are refused for them with a reason instead of resuming. Resume refuses one still running interactively.
 
 ## 2026-12-12
 * **Update**: [Capabilities](/providers/capabilities.md) now lists `preview` as unsupported for Claude Code too, matching the adapter, as do the [Claude Code](/providers/claude-code.md) and [Codex](/providers/codex.md) operation tables, and says why: the transcripts are read for the [conversation pane](/ui/conversation-pane.md), not for a row excerpt. The reasons `agnt doctor` prints for it no longer ask for a transcript source that now exists.

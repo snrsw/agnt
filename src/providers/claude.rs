@@ -220,6 +220,18 @@ impl ClaudeAdapter {
 pub const INTERACTIVE_REASON: &str =
     "this session runs interactively in its own terminal, not as a background job; switch to that terminal";
 
+/// Why resume is refused for a session running interactively elsewhere.
+pub const RESUME_INTERACTIVE_REASON: &str =
+    "this session is running interactively in another terminal; resuming it here would run it twice";
+
+/// True when the active listing shows `session_id` as an interactive
+/// session, one with no background job handle.
+fn running_interactively(active: &[AgentEntry], session_id: &str) -> bool {
+    active
+        .iter()
+        .any(|e| e.id.is_none() && e.native_id() == session_id)
+}
+
 /// The job handle an operation needs, or why there is none.
 fn job_id_of(entry: AgentEntry, operation: Operation) -> Result<String, AdapterError> {
     entry.id.ok_or(AdapterError::Unsupported {
@@ -398,6 +410,18 @@ impl Adapter for ClaudeAdapter {
 
     async fn resume(&self, key: &SessionKey, cwd: &Path) -> Result<AttachPlan, AdapterError> {
         let bin = self.bin(Operation::Resume)?;
+        // An interactive session still running in its own terminal would run
+        // twice. A listing that fails says nothing either way, so resume is
+        // allowed then, as it was before interactive sessions were listed.
+        if let Ok(active) = self.list(false).await
+            && running_interactively(&active, &key.native_session_id)
+        {
+            return Err(AdapterError::Unsupported {
+                provider: Provider::Claude,
+                operation: Operation::Resume,
+                reason: RESUME_INTERACTIVE_REASON.into(),
+            });
+        }
         Ok(AttachPlan {
             program: bin.to_path_buf(),
             args: vec!["--resume".into(), key.native_session_id.clone()],
@@ -514,6 +538,21 @@ mod tests {
         assert_eq!(e.runtime_state(false), RuntimeState::Unknown);
         e.status = Some("something-new".into());
         assert_eq!(e.runtime_state(true), RuntimeState::Unknown);
+    }
+
+    #[test]
+    fn resume_is_refused_only_for_a_session_running_interactively() {
+        let active = entries(WITH_INTERACTIVE);
+        assert!(running_interactively(
+            &active,
+            "7c0e5c1a-1111-4222-8333-944455556666"
+        ));
+        // A background job is attached, not guarded here; an absent one is free.
+        assert!(!running_interactively(
+            &active,
+            "3f6a6553-7021-4f78-b4fc-5803a9340fe9"
+        ));
+        assert!(!running_interactively(&active, "not-listed"));
     }
 
     #[test]
