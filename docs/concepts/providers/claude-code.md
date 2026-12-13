@@ -32,6 +32,10 @@ All operations go through the official `claude` CLI.[^claude-rs]
 
 **A background job ID and a conversation UUID are different things, and agnt keeps them apart.**[^adr-0001] The job ID is a runtime handle used by `attach` and `stop`. The UUID is the [session key](/model/session-key.md) used by `--resume`. Resuming restores a conversation; it does not mean the old process was kept.
 
+# Interactive sessions
+
+`claude agents --json` also lists sessions running interactively in their own terminal (`kind: "interactive"`). They have a conversation UUID but no job ID and no `state`, only the process `status`.[^claude-rs] agnt shows them as rows: `busy` is Running and `idle` is Idle while listed as active; any other status stays Unknown. With no job ID there is nothing for `claude attach`, `stop`, or `rm` to act on, so those are refused with the reason "switch to that terminal". agnt never resumes one instead, which would run the conversation twice. An entry with neither ID is skipped, and no entry can fail the whole listing.
+
 # Execution model
 
 Claude runs sessions in its own background service. agnt is a client: it starts, observes, and attaches, and work keeps running when you return to the list. The [conversation pane](/ui/conversation-pane.md) reads `~/.claude/projects/<cwd slug>/<session id>.jsonl`.
