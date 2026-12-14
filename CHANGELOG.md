@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.0.8](https://github.com/snrsw/agnt/compare/0.0.7...0.0.8) - 2026-12-13
+
+### Other Changes
+- 📝(capabilities): say preview is unsupported for Claude too, with current reasons by @snrsw in https://github.com/snrsw/agnt/pull/38
+- 📝 Stop pointing at the untracked design doc and P0 validation notes by @snrsw in https://github.com/snrsw/agnt/pull/39
+- 📝(adr): accept ADR-0001 and record how each condition was settled by @snrsw in https://github.com/snrsw/agnt/pull/41
+- 🐛(claude): list interactive sessions instead of failing the whole listing by @snrsw in https://github.com/snrsw/agnt/pull/44
+- ✨(links): suggest a session's PR from its branch through gh by @snrsw in https://github.com/snrsw/agnt/pull/42
+
 ## [0.0.7](https://github.com/snrsw/agnt/compare/0.0.6...0.0.7) - 2026-12-11
 
 ### Other Changes
