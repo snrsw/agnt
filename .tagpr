@@ -2,4 +2,5 @@
     vPrefix = false
     releaseBranch = main
     changelog = true
-	versionFile = -
+    versionFile = Cargo.toml
+    postVersionCommand = cargo update --workspace
