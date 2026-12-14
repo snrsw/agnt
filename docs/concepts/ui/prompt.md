@@ -4,7 +4,7 @@ title: Prompt
 description: The always-live input at the bottom - type a task to start, or switch to your real shell with Shift+Tab.
 resource: https://github.com/snrsw/agnt/blob/main/src/shell.rs
 tags: [ui, shell]
-generated: { by: claude-opus-5-5, at: 2026-10-18T00:00:00Z }
+generated: { by: claude-opus-5-5, at: 2026-12-15T00:00:00Z }
 sources:
   - id: readme
     resource: https://github.com/snrsw/agnt/blob/main/README.md
@@ -39,7 +39,7 @@ sources:
 | `Ctrl+W` / `Ctrl+U` | Delete the word before the caret / clear the prompt |
 | `Ctrl+C` | Clear the prompt; on an empty prompt, quit agnt[^app-rs] |
 | Paste | Insert the pasted text at the caret, line breaks included; a paste never starts a session[^terminal-rs] |
-| Click a row / mouse wheel | Select that session / move the selection up or down[^app-rs] |
+| Click a row / mouse wheel | Select that session / move the selection up or down; over the [conversation pane](/ui/conversation-pane.md) the wheel scrolls the pane instead[^app-rs] |
 | `?` on an empty prompt | List every key |
 
 `↑` `↓` stay with the session list, so the caret moves only horizontally.[^readme] `Backspace` counts as Delete because it is the key labelled "delete" on a Mac. Either one opens a dialog first, and only after the key has rested for 1.2 seconds since it last erased text, which outlasts the usual delay before a held key starts repeating, so holding Backspace past the last character does not open it.[^app-rs] The dialog names the session by its title, agent, state and repository. Typing (including Shift+Enter, where the terminal can report it) or pasting closes it and goes to the prompt, so the Enter that ends a task never confirms a delete. After a delete the next row is selected, not the first.[^app-rs]

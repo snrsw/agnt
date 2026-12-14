@@ -1,5 +1,8 @@
 # Update Log
 
+## 2026-12-15
+* **Update**: The mouse wheel over the [conversation pane](/ui/conversation-pane.md) now scrolls the pane instead of moving the selection. While scrolled back, the pane holds its turns still and rereads them on return to the newest. [Prompt](/ui/prompt.md) gives the gesture.
+
 ## 2026-12-13
 * **Update**: [Claude Code](/providers/claude-code.md) now describes interactive sessions. Claude Code 2.1.337 lists them in `claude agents --json` without a job ID, and that one entry made agnt reject the whole Claude listing. They now show as rows (`busy` Running, `idle` Idle), and attach, stop, and delete are refused for them with a reason instead of resuming. Resume refuses one still running interactively.
 
