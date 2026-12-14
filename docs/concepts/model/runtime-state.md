@@ -39,7 +39,7 @@ The Status [view](/ui/views.md) sorts by this rank, so sessions that need the us
 **A state agnt did not observe is Unknown, never a guess.**[^adr-0001] Examples:
 
 * A row loaded from the cache before the first refresh.
-* A Codex session, because Codex has no observation interface agnt can use yet (see [Codex](/providers/codex.md)).
+* A Codex session the Codex daemon is not hosting: one that has finished, one run with `--no-daemon`, or any Codex session while no daemon runs. Codex sessions the daemon hosts show idle, running, waiting, or error (see [Codex](/providers/codex.md)).
 * A value from a newer provider that this agnt does not recognise; it deserializes to Unknown instead of failing.
 
 When an observation goes stale, the previous state is kept as `last_known_state`. The row then reads `Unknown (Needs approval)`, telling the user what it was without claiming it still is.

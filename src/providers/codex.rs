@@ -1,17 +1,28 @@
 //! Codex adapter.
 //!
-//! Codex has no scriptable session listing: `codex agents` is itself a TUI and
-//! the App Server is reached over a socket protocol. So discovery uses a
-//! **read-only history reader** over `~/.codex/sessions/**/rollout-*.jsonl`,
-//! whose first line is a `session_meta` record. This comment states that
-//! choice and the format it reads.
+//! Codex has no scriptable session listing: `codex agents` is itself a TUI.
+//! So discovery uses a **read-only history reader** over
+//! `~/.codex/sessions/**/rollout-*.jsonl`, whose first line is a
+//! `session_meta` record. This comment states that choice and the format it
+//! reads.
 //!
-//! Because that reader sees files and not processes, a discovered session's
-//! state is always Unknown: a rollout file says a conversation existed, never
-//! that it is running now. `attach`, `stop`, and `observe` stay unsupported
-//! until the App Server protocol is validated (snrsw/agnt#35) — resuming a
-//! conversation is not the same as attaching to a running one, and guessing
-//! would risk a double execution.
+//! A rollout file says a conversation existed, never that it is running now.
+//! Running state comes from the Codex daemon instead: interactive `codex`
+//! runs its threads in a shared local App Server unless given `--no-daemon`,
+//! and agnt asks it over its control socket (`codex_app`). That covers:
+//!
+//! - `observe`: the status of each thread the daemon has loaded. Discovery
+//!   overlays it on the history rows, and the refresh timer polls it alone.
+//!   A thread the daemon has not loaded stays Unknown, never Stopped: a
+//!   `--no-daemon` terminal may be running it.
+//! - `attach`: `codex resume <id>`, which rejoins a thread the daemon has
+//!   loaded. Only offered while it is loaded, since resuming one that runs
+//!   somewhere else could run the conversation twice.
+//! - `stop`: interrupts the current turn (`turn/interrupt`). Codex has no
+//!   stable way to close a thread, so the session stays open.
+//!
+//! agnt never starts the daemon. With no daemon, rows stay Unknown and
+//! attach and stop say why they cannot act.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -21,12 +32,14 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
+use super::codex_app::{self, AppServerError, Limits};
 use super::process::{find_in_path, run, version_of};
 use super::{
     Adapter, AdapterError, AttachPlan, Discovery, RuntimeUpdate, StartOutcome, StartRequest, StopResult,
 };
 use crate::model::{
-    Capabilities, Operation, Origin, Provider, Runtime, RuntimeState, Session, SessionKey, Support, text,
+    Capabilities, Operation, Origin, Provider, Runtime, RuntimeHandle, RuntimeState, Session, SessionKey,
+    Support, text,
 };
 use crate::transcript::{self, Turn};
 
@@ -60,8 +73,19 @@ pub fn shell_quote(arg: &str) -> String {
 }
 pub const BINARY: &str = "codex";
 
-/// Why the operations that need a live connection are unsupported.
-pub const APP_SERVER_REASON: &str = "needs the Codex App Server protocol, which agnt does not use yet";
+/// Why attach refuses a thread the daemon has not loaded. Resuming it could
+/// run the conversation a second time, next to a `--no-daemon` terminal.
+pub const NOT_IN_DAEMON_REASON: &str = "this thread is not running in the Codex daemon, so there is nothing to attach to; \
+     if it runs in another terminal, switch there, otherwise resume it";
+
+/// What observe, attach and stop mean for Codex, as `agnt doctor` says it.
+pub const OBSERVE_NOTE: &str = "through the Codex daemon; sessions it does not run stay Unknown";
+pub const ATTACH_NOTE: &str = "only while the Codex daemon runs the session";
+pub const STOP_NOTE: &str = "interrupts the current turn; the session stays open";
+
+/// Why stop cannot act on a thread the daemon does not hold.
+pub const STOP_NOT_IN_DAEMON_REASON: &str =
+    "this thread is not running in the Codex daemon; interrupt it in the terminal it runs in";
 
 /// Why `preview` is unsupported: the rollout transcript is read for the
 /// conversation pane (`conversation`), and no row excerpt is taken from it.
@@ -131,6 +155,7 @@ pub struct CodexAdapter {
     binary: Option<PathBuf>,
     home: Option<PathBuf>,
     window: chrono::Duration,
+    limits: Limits,
 }
 
 impl CodexAdapter {
@@ -139,18 +164,30 @@ impl CodexAdapter {
             binary: find_in_path(BINARY),
             home: default_codex_home(),
             window: chrono::Duration::days(HISTORY_WINDOW_DAYS),
+            limits: Limits::DEFAULT,
         }
     }
 
+    /// A given binary and no Codex home, so nothing of this machine's
+    /// `~/.codex` is read and its daemon is never reached; `with_home` sets
+    /// one.
     pub fn with_binary(path: impl Into<PathBuf>) -> Self {
         Self {
             binary: Some(path.into()),
-            home: default_codex_home(),
+            home: None,
             window: chrono::Duration::days(HISTORY_WINDOW_DAYS),
+            limits: Limits::DEFAULT,
         }
     }
 
-    /// Point the history reader at a different `~/.codex`, for tests.
+    /// Wait on the daemon for less, for tests.
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Point the history reader, and the daemon socket looked for under it,
+    /// at a different `~/.codex`, for tests.
     pub fn with_home(mut self, home: impl Into<PathBuf>) -> Self {
         self.home = Some(home.into());
         self
@@ -179,6 +216,99 @@ impl CodexAdapter {
             operation,
             reason: format!("`{BINARY}` not found in PATH"),
         })
+    }
+
+    /// A connection to this home's daemon, or `None` when there is no
+    /// daemon to talk to. Never starts one.
+    async fn daemon(
+        &self,
+        operation: Operation,
+    ) -> Result<Option<codex_app::Connection<tokio::net::UnixStream>>, AdapterError> {
+        let Some(home) = self.home.as_deref() else {
+            return Ok(None);
+        };
+        match codex_app::connect(&codex_app::socket_path(home), home, self.limits).await {
+            Ok(conn) => Ok(Some(conn)),
+            Err(AppServerError::NoDaemon(_)) => Ok(None),
+            Err(e) => Err(self.daemon_error(operation, e)),
+        }
+    }
+
+    fn daemon_error(&self, operation: Operation, e: AppServerError) -> AdapterError {
+        match e {
+            AppServerError::Unsupported(reason) => self.unsupported(operation, &reason),
+            AppServerError::Timeout { method, limit } => AdapterError::Timeout {
+                command: format!("codex daemon {method}"),
+                timeout_ms: limit.as_millis() as u64,
+            },
+            e => AdapterError::Io(std::io::Error::other(format!("Codex daemon: {e}"))),
+        }
+    }
+
+    /// The daemon's connection and whether it holds `key`'s thread, or
+    /// `None` when there is no daemon.
+    async fn daemon_holding(
+        &self,
+        key: &SessionKey,
+        operation: Operation,
+    ) -> Result<Option<(codex_app::Connection<tokio::net::UnixStream>, bool)>, AdapterError> {
+        let Some(mut conn) = self.daemon(operation).await? else {
+            return Ok(None);
+        };
+        let loaded = conn
+            .loaded_threads()
+            .await
+            .map_err(|e| self.daemon_error(operation, e))?;
+        let holds = loaded.contains(&key.native_session_id);
+        Ok(Some((conn, holds)))
+    }
+
+    /// The state the daemon reports for each of `keys` it has loaded, or
+    /// `None` when there is no daemon. A thread that unloads between the
+    /// listing and its read is skipped, not an error.
+    async fn observe_daemon(&self, keys: &[SessionKey]) -> Result<Option<Vec<RuntimeUpdate>>, AdapterError> {
+        let Some(mut conn) = self.daemon(Operation::Observe).await? else {
+            return Ok(None);
+        };
+        let loaded = conn
+            .loaded_threads()
+            .await
+            .map_err(|e| self.daemon_error(Operation::Observe, e))?;
+        let server = self
+            .home
+            .as_deref()
+            .map(|h| codex_app::socket_path(h).display().to_string())
+            .unwrap_or_default();
+        let mut updates = Vec::new();
+        for key in keys {
+            let id = &key.native_session_id;
+            if key.provider != Provider::Codex || !loaded.contains(id) {
+                continue;
+            }
+            let view = match conn.read_thread(id).await {
+                Ok(view) => view,
+                Err(AppServerError::Rpc { .. }) => continue,
+                Err(e) => return Err(self.daemon_error(Operation::Observe, e)),
+            };
+            let Some(state) = view.status.runtime_state() else {
+                continue;
+            };
+            let mut runtime = Runtime::observed(
+                state,
+                format!("codex daemon thread/read: {}", view.status.describe()),
+                Utc::now(),
+            );
+            runtime.handle = Some(RuntimeHandle::CodexThread {
+                server: server.clone(),
+                thread_id: id.clone(),
+            });
+            updates.push(RuntimeUpdate {
+                key: key.clone(),
+                runtime,
+            });
+        }
+        conn.close().await;
+        Ok(Some(updates))
     }
 }
 
@@ -247,7 +377,7 @@ pub fn read_history(home: &Path, cutoff: Option<DateTime<Utc>>) -> (Vec<Session>
                 state: RuntimeState::Unknown,
                 handle: None,
                 evidence: format!(
-                    "codex history file ({}); liveness needs the App Server",
+                    "codex history file ({}); not seen running in the Codex daemon",
                     meta.originator.as_deref().unwrap_or("unknown originator")
                 ),
                 observed_at: Some(Utc::now()),
@@ -344,14 +474,19 @@ impl Adapter for CodexAdapter {
         if self.binary.is_none() {
             return Capabilities::none(format!("`{BINARY}` not found in PATH"));
         }
+        // Observe, attach and stop go through the daemon, which starts
+        // lazily and comes and goes, so a probe made here would go stale.
+        // They are supported whenever Codex is installed, and each call says
+        // what it found: with no daemon, rows stay Unknown and attach and
+        // stop refuse with a reason.
         Capabilities {
             discover: Support::Supported,
-            observe: Support::unsupported(APP_SERVER_REASON),
+            observe: Support::supported_as(OBSERVE_NOTE),
             preview: Support::unsupported(PREVIEW_REASON),
             start: Support::Supported,
-            attach: Support::unsupported(APP_SERVER_REASON),
+            attach: Support::supported_as(ATTACH_NOTE),
             resume: Support::Supported,
-            stop: Support::unsupported(APP_SERVER_REASON),
+            stop: Support::supported_as(STOP_NOTE),
             delete: Support::Supported,
         }
     }
@@ -376,20 +511,36 @@ impl Adapter for CodexAdapter {
             status: "join error".into(),
             stderr: e.to_string(),
         })?;
+        let mut sessions = sessions;
+
+        // Overlay what the daemon says is running. Its absence or failure
+        // leaves the rows as history and only changes the note: the files
+        // were read either way.
+        let keys: Vec<SessionKey> = sessions.iter().map(|s| s.key.clone()).collect();
+        let live = match self.observe_daemon(&keys).await {
+            Ok(Some(updates)) => {
+                let running = updates.len();
+                for u in updates {
+                    if let Some(s) = sessions.iter_mut().find(|s| s.key == u.key) {
+                        s.runtime = u.runtime;
+                    }
+                }
+                format!("{running} running in the Codex daemon")
+            }
+            Ok(None) => "no Codex daemon running, so running state is unconfirmed".to_string(),
+            Err(e) => format!("running state unconfirmed: {e}"),
+        };
 
         // The scope has to be visible: a reader that silently drops rows is
         // indistinguishable from one that failed.
         let days = self.window.num_days();
         let note = if older > 0 {
             format!(
-                "{} conversations from the last {days}d ({older} older not read); running state needs the App Server",
+                "{} conversations from the last {days}d ({older} older not read); {live}",
                 sessions.len()
             )
         } else {
-            format!(
-                "{} conversations from the last {days}d; running state needs the App Server",
-                sessions.len()
-            )
+            format!("{} conversations from the last {days}d; {live}", sessions.len())
         };
         Ok(Discovery {
             sessions,
@@ -398,8 +549,15 @@ impl Adapter for CodexAdapter {
         })
     }
 
-    async fn observe(&self, _keys: &[SessionKey]) -> Result<Vec<RuntimeUpdate>, AdapterError> {
-        Err(self.unsupported(Operation::Observe, APP_SERVER_REASON))
+    /// No daemon is an empty answer, not an error: nothing runs there, and
+    /// nothing is said about threads it does not hold.
+    async fn observe(&self, keys: &[SessionKey]) -> Result<Vec<RuntimeUpdate>, AdapterError> {
+        self.bin(Operation::Observe)?;
+        Ok(self.observe_daemon(keys).await?.unwrap_or_default())
+    }
+
+    fn polls_by_observe(&self) -> bool {
+        true
     }
 
     async fn preview(&self, _key: &SessionKey, _max_chars: usize) -> Result<Option<String>, AdapterError> {
@@ -436,8 +594,25 @@ impl Adapter for CodexAdapter {
         }))
     }
 
-    async fn attach(&self, _key: &SessionKey) -> Result<AttachPlan, AdapterError> {
-        Err(self.unsupported(Operation::Attach, APP_SERVER_REASON))
+    /// `codex resume <id>` rejoins a thread the daemon has loaded instead of
+    /// running it again, so it attaches, but only once the daemon confirms
+    /// it holds the thread. Anything else is refused, never resumed.
+    async fn attach(&self, key: &SessionKey) -> Result<AttachPlan, AdapterError> {
+        let bin = self.bin(Operation::Attach)?.to_path_buf();
+        let Some((mut conn, true)) = self.daemon_holding(key, Operation::Attach).await? else {
+            return Err(self.unsupported(Operation::Attach, NOT_IN_DAEMON_REASON));
+        };
+        let id = key.native_session_id.clone();
+        // The thread's own directory, as the daemon has it, so Codex opens
+        // where the conversation is filed.
+        let cwd = conn.read_thread(&id).await.ok().and_then(|v| v.cwd);
+        conn.close().await;
+        Ok(AttachPlan {
+            program: bin,
+            args: vec!["resume".into(), id],
+            cwd,
+            note: "Rejoining the thread running in the Codex daemon. Quit Codex to come back to the list; the thread stays in the daemon.".into(),
+        })
     }
 
     async fn resume(&self, key: &SessionKey, cwd: &Path) -> Result<AttachPlan, AdapterError> {
@@ -450,12 +625,45 @@ impl Adapter for CodexAdapter {
         })
     }
 
-    async fn stop(&self, _key: &SessionKey) -> Result<StopResult, AdapterError> {
-        Err(self.unsupported(Operation::Stop, APP_SERVER_REASON))
+    /// Interrupt the turn in progress. The session stays open: Codex has no
+    /// stable way to close a thread. The daemon answers once the turn has
+    /// ended, which can take longer than agnt waits, so a timeout after the
+    /// interrupt was sent is reported as requested, not as a failure.
+    async fn stop(&self, key: &SessionKey) -> Result<StopResult, AdapterError> {
+        self.bin(Operation::Stop)?;
+        let Some((mut conn, true)) = self.daemon_holding(key, Operation::Stop).await? else {
+            return Err(self.unsupported(Operation::Stop, STOP_NOT_IN_DAEMON_REASON));
+        };
+        let id = &key.native_session_id;
+        let turn = match conn.active_turn(id).await {
+            Ok(turn) => turn,
+            Err(e) => return Err(self.daemon_error(Operation::Stop, e)),
+        };
+        let Some(turn) = turn else {
+            conn.close().await;
+            return Ok(StopResult::NothingRunning {
+                note: "no turn is running in the Codex daemon; the session stays open".into(),
+            });
+        };
+        let result = match conn.interrupt(id, &turn).await {
+            Ok(()) => Ok(StopResult::Interrupted {
+                note: format!("interrupted turn {turn}; the session stays open"),
+            }),
+            Err(AppServerError::Timeout { .. }) => Ok(StopResult::Requested {
+                note: format!(
+                    "asked Codex to interrupt turn {turn}; it has not confirmed the turn ended yet. The session stays open"
+                ),
+            }),
+            Err(e) => Err(self.daemon_error(Operation::Stop, e)),
+        };
+        conn.close().await;
+        result
     }
 
     /// `--force` skips Codex's own prompt: agnt has already asked, and the
-    /// CLI runs with no terminal to ask on.
+    /// CLI runs with no terminal to ask on. Unlike Claude's delete, nothing
+    /// is stopped first: delete does not depend on the daemon or on
+    /// interrupting a turn.
     async fn delete(&self, key: &SessionKey) -> Result<(), AdapterError> {
         let bin = self.bin(Operation::Delete)?;
         run(
@@ -759,23 +967,304 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resume_is_supported_but_attach_and_stop_are_not() {
+    async fn resume_reopens_the_conversation_in_its_directory() {
         let a = CodexAdapter::with_binary("/usr/bin/true");
         let key = SessionKey::new(Provider::Codex, "01a07697-25db-7b01-ad8b-1aa4ce86c953");
 
         let plan = a.resume(&key, Path::new("/Users/me/src/api")).await.unwrap();
         assert_eq!(plan.args, vec!["resume", "01a07697-25db-7b01-ad8b-1aa4ce86c953"]);
         assert_eq!(plan.cwd.as_deref(), Some(Path::new("/Users/me/src/api")));
+    }
 
-        let caps = a.capabilities().await;
-        assert!(caps.resume.is_supported());
+    /// The daemon starts lazily, so whether it runs is found per call, not
+    /// once at startup: the operations are supported whenever Codex is.
+    #[tokio::test]
+    async fn observe_attach_and_stop_are_supported_with_or_without_a_daemon() {
+        let home = tempfile::tempdir().unwrap();
+        let caps = CodexAdapter::with_binary("/usr/bin/true")
+            .with_home(home.path())
+            .capabilities()
+            .await;
         assert!(caps.discover.is_supported());
-        assert!(!caps.attach.is_supported());
-        assert!(!caps.stop.is_supported());
+        assert!(caps.observe.is_supported());
+        assert!(caps.attach.is_supported());
+        assert!(caps.resume.is_supported());
+        assert!(caps.stop.is_supported());
+        // What stop means for Codex is said wherever capabilities are shown.
+        assert_eq!(caps.stop, Support::supported_as(STOP_NOTE));
+        assert!(STOP_NOTE.contains("interrupts the current turn"));
+        assert!(caps.delete.is_supported());
+        assert!(!caps.preview.is_supported());
 
-        // Never a silent success: both report why.
-        assert!(a.attach(&key).await.unwrap_err().is_unsupported());
-        assert!(a.stop(&key).await.unwrap_err().is_unsupported());
+        let none = CodexAdapter {
+            binary: None,
+            ..CodexAdapter::with_binary("/x")
+        };
+        assert!(!none.capabilities().await.observe.is_supported());
+    }
+
+    // ----- through a fake daemon -------------------------------------------
+
+    use crate::providers::codex_app::fake::{self, FakeDaemon};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    const LIVE: &str = "019a0000-0000-7000-8000-000000000001";
+    const WAITING: &str = "019a0000-0000-7000-8000-000000000002";
+    const IDLE: &str = "019a0000-0000-7000-8000-000000000003";
+    const HISTORY: &str = "019a0000-0000-7000-8000-000000000004";
+
+    const QUICK: Limits = Limits {
+        connect: Duration::from_millis(500),
+        request: Duration::from_millis(500),
+        total: Duration::from_millis(800),
+    };
+
+    /// A daemon holding LIVE (running turn "turn-7"), WAITING (on approval)
+    /// and IDLE; HISTORY is not loaded. `interrupt` answers turn/interrupt.
+    fn codex_daemon(home: &Path, interrupt: bool) -> FakeDaemon {
+        fake::serve(
+            home,
+            home,
+            Arc::new(move |req: &Value| {
+                let id = req["id"].clone();
+                let thread = req["params"]["threadId"].as_str().unwrap_or_default();
+                let result = match req["method"].as_str().unwrap_or_default() {
+                    "thread/loaded/list" => json!({"data": [LIVE, WAITING, IDLE], "nextCursor": null}),
+                    "thread/read" => {
+                        let status = match thread {
+                            LIVE => json!({"type": "active", "activeFlags": []}),
+                            WAITING => json!({"type": "active", "activeFlags": ["waitingOnApproval"]}),
+                            IDLE => json!({"type": "idle"}),
+                            _ => json!({"type": "notLoaded"}),
+                        };
+                        json!({"thread": {"id": thread, "status": status, "cwd": "/w/live", "turns": []}})
+                    }
+                    "thread/turns/list" => {
+                        let status = if thread == LIVE { "inProgress" } else { "completed" };
+                        json!({"data": [{"id": "turn-7", "status": status, "items": []}], "nextCursor": null})
+                    }
+                    "turn/interrupt" if interrupt => json!({}),
+                    "turn/interrupt" => return vec![],
+                    _ => return vec![json!({"id": id, "error": {"code": -32601, "message": "unknown"}})],
+                };
+                vec![json!({"id": id, "result": result})]
+            }),
+        )
+    }
+
+    fn adapter(home: &Path) -> CodexAdapter {
+        CodexAdapter::with_binary("/usr/bin/true")
+            .with_home(home)
+            .with_limits(QUICK)
+    }
+
+    fn key(id: &str) -> SessionKey {
+        SessionKey::new(Provider::Codex, id)
+    }
+
+    #[tokio::test]
+    async fn observe_reports_each_loaded_thread_and_nothing_else() {
+        let home = tempfile::tempdir().unwrap();
+        let fake = codex_daemon(home.path(), true);
+        let keys = [key(LIVE), key(WAITING), key(IDLE), key(HISTORY)];
+        let updates = adapter(home.path()).observe(&keys).await.unwrap();
+        let got: Vec<(&str, RuntimeState)> = updates
+            .iter()
+            .map(|u| (u.key.native_session_id.as_str(), u.runtime.state))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (LIVE, RuntimeState::Running),
+                (WAITING, RuntimeState::WaitingApproval),
+                (IDLE, RuntimeState::Idle),
+            ]
+        );
+        assert!(matches!(
+            &updates[0].runtime.handle,
+            Some(RuntimeHandle::CodexThread { thread_id, .. }) if thread_id == LIVE
+        ));
+        // The unloaded thread is not even read.
+        let reads: Vec<String> = fake
+            .received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|v| v["method"] == "thread/read")
+            .map(|v| v["params"]["threadId"].as_str().unwrap().to_string())
+            .collect();
+        assert!(!reads.contains(&HISTORY.to_string()));
+    }
+
+    #[tokio::test]
+    async fn no_daemon_observes_nothing_and_rows_stay_unknown() {
+        let home = home_with(
+            &[("rollout-x.jsonl", meta_line(LIVE, "/w", &days_ago(1), "\"cli\""))],
+            None,
+        );
+        let a = adapter(home.path());
+        assert!(a.observe(&[key(LIVE)]).await.unwrap().is_empty());
+        let d = a.discover().await.unwrap();
+        assert_eq!(d.sessions[0].runtime.state, RuntimeState::Unknown);
+        assert!(d.scope_note.contains("no Codex daemon"), "{}", d.scope_note);
+    }
+
+    #[tokio::test]
+    async fn a_daemon_for_another_codex_home_is_not_believed() {
+        let home = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let _fake = fake::serve(
+            home.path(),
+            other.path(),
+            Arc::new(|req: &Value| {
+                vec![json!({"id": req["id"], "result": {"data": [LIVE], "nextCursor": null}})]
+            }),
+        );
+        let a = adapter(home.path());
+        assert!(a.observe(&[key(LIVE)]).await.unwrap().is_empty());
+        assert!(a.attach(&key(LIVE)).await.unwrap_err().is_unsupported());
+    }
+
+    #[tokio::test]
+    async fn discovery_overlays_the_daemon_on_history() {
+        let home = home_with(
+            &[
+                (
+                    "rollout-a.jsonl",
+                    meta_line(LIVE, "/w/live", &days_ago(1), "\"cli\""),
+                ),
+                (
+                    "rollout-b.jsonl",
+                    meta_line(HISTORY, "/w/old", &days_ago(2), "\"cli\""),
+                ),
+            ],
+            None,
+        );
+        let _fake = codex_daemon(home.path(), true);
+        let d = adapter(home.path()).discover().await.unwrap();
+        let state = |id: &str| {
+            d.sessions
+                .iter()
+                .find(|s| s.key.native_session_id == id)
+                .unwrap()
+                .runtime
+                .state
+        };
+        assert_eq!(state(LIVE), RuntimeState::Running);
+        assert_eq!(state(HISTORY), RuntimeState::Unknown);
+        assert!(
+            d.scope_note.contains("1 running in the Codex daemon"),
+            "{}",
+            d.scope_note
+        );
+    }
+
+    #[tokio::test]
+    async fn an_old_daemon_without_the_method_leaves_discovery_working() {
+        let home = home_with(
+            &[("rollout-a.jsonl", meta_line(LIVE, "/w", &days_ago(1), "\"cli\""))],
+            None,
+        );
+        let _fake = fake::serve(
+            home.path(),
+            home.path(),
+            Arc::new(|req: &Value| {
+                vec![json!({"id": req["id"], "error": {"code": -32601, "message": "no"}})]
+            }),
+        );
+        let a = adapter(home.path());
+        assert!(a.observe(&[key(LIVE)]).await.unwrap_err().is_unsupported());
+        let d = a.discover().await.unwrap();
+        assert_eq!(d.sessions.len(), 1);
+        assert_eq!(d.sessions[0].runtime.state, RuntimeState::Unknown);
+        assert!(d.scope_note.contains("unconfirmed"), "{}", d.scope_note);
+    }
+
+    #[tokio::test]
+    async fn attach_rejoins_a_thread_the_daemon_holds() {
+        let home = tempfile::tempdir().unwrap();
+        let _fake = codex_daemon(home.path(), true);
+        let plan = adapter(home.path()).attach(&key(LIVE)).await.unwrap();
+        assert_eq!(plan.args, vec!["resume", LIVE]);
+        assert_eq!(plan.cwd.as_deref(), Some(Path::new("/w/live")));
+    }
+
+    /// Resuming a thread the daemon does not hold could run it twice, next
+    /// to a `--no-daemon` terminal. Attach refuses instead.
+    #[tokio::test]
+    async fn attach_refuses_a_thread_the_daemon_does_not_hold() {
+        let home = tempfile::tempdir().unwrap();
+        let a = adapter(home.path());
+        // No daemon at all.
+        let err = a.attach(&key(LIVE)).await.unwrap_err();
+        assert!(err.is_unsupported(), "{err}");
+        assert!(
+            err.to_string().contains("not running in the Codex daemon"),
+            "{err}"
+        );
+        // A daemon that has not loaded it.
+        let _fake = codex_daemon(home.path(), true);
+        let err = a.attach(&key(HISTORY)).await.unwrap_err();
+        assert!(err.is_unsupported(), "{err}");
+    }
+
+    #[tokio::test]
+    async fn stop_interrupts_the_running_turn_and_leaves_the_session_open() {
+        let home = tempfile::tempdir().unwrap();
+        let fake = codex_daemon(home.path(), true);
+        let result = adapter(home.path()).stop(&key(LIVE)).await.unwrap();
+        assert!(
+            matches!(&result, StopResult::Interrupted { note } if note.contains("turn-7") && note.contains("stays open")),
+            "{result:?}"
+        );
+        let sent = fake.received.lock().unwrap().clone();
+        let interrupt = sent.iter().find(|v| v["method"] == "turn/interrupt").unwrap();
+        assert_eq!(interrupt["params"], json!({"threadId": LIVE, "turnId": "turn-7"}));
+    }
+
+    #[tokio::test]
+    async fn stop_with_no_turn_running_interrupts_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let fake = codex_daemon(home.path(), true);
+        let result = adapter(home.path()).stop(&key(IDLE)).await.unwrap();
+        assert!(matches!(&result, StopResult::NothingRunning { .. }), "{result:?}");
+        assert!(!fake.methods().contains(&"turn/interrupt".to_string()));
+    }
+
+    #[tokio::test]
+    async fn stop_unconfirmed_in_time_is_requested_not_failed() {
+        let home = tempfile::tempdir().unwrap();
+        let _fake = codex_daemon(home.path(), false);
+        let result = adapter(home.path()).stop(&key(LIVE)).await.unwrap();
+        assert!(matches!(result, StopResult::Requested { .. }), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn stop_refuses_without_the_thread_in_the_daemon() {
+        let home = tempfile::tempdir().unwrap();
+        let a = adapter(home.path());
+        assert!(a.stop(&key(LIVE)).await.unwrap_err().is_unsupported());
+        let fake = codex_daemon(home.path(), true);
+        assert!(a.stop(&key(HISTORY)).await.unwrap_err().is_unsupported());
+        assert!(!fake.methods().contains(&"turn/interrupt".to_string()));
+    }
+
+    /// A daemon that accepts but never answers costs attach at most the
+    /// connection's one deadline, and attach then refuses.
+    #[tokio::test]
+    async fn a_stalled_daemon_cannot_hold_attach_past_the_deadline() {
+        let home = tempfile::tempdir().unwrap();
+        let _fake = fake::serve(home.path(), home.path(), Arc::new(|_: &Value| vec![]));
+        let started = std::time::Instant::now();
+        let err = adapter(home.path()).attach(&key(LIVE)).await.unwrap_err();
+        assert!(matches!(err, AdapterError::Timeout { .. }), "{err}");
+        assert!(started.elapsed() < QUICK.total + Duration::from_millis(300));
+    }
+
+    #[test]
+    fn the_timer_polls_codex_by_observing() {
+        assert!(CodexAdapter::with_binary("/x").polls_by_observe());
     }
 
     #[tokio::test]
@@ -815,6 +1304,6 @@ mod tests {
         let a = CodexAdapter::with_binary("/usr/bin/true").with_home(home.path());
         let d = a.discover().await.unwrap();
         assert_eq!(d.sessions.len(), 1);
-        assert!(d.scope_note.contains("App Server"));
+        assert!(d.scope_note.contains("Codex daemon"), "{}", d.scope_note);
     }
 }
