@@ -1002,7 +1002,8 @@ fn conversation_lines(
             let (hidden, shown) = rest[..run].split_at(run.saturating_sub(TOOL_RUN_SHOWN));
             if !hidden.is_empty() {
                 let failed = hidden.iter().filter(|t| t.failed).count();
-                let mut note = format!("  … {} earlier tool calls", hidden.len());
+                let calls = if hidden.len() == 1 { "call" } else { "calls" };
+                let mut note = format!("  … {} earlier tool {calls}", hidden.len());
                 if failed > 0 {
                     note.push_str(&format!(", {failed} failed"));
                 }
@@ -2150,6 +2151,8 @@ mod tests {
                 "Fixed.",
             ]
         );
+        let one = conversation_lines(&turns[1..5], "Claude", 60, now);
+        assert_eq!(one[0].to_string(), "  … 1 earlier tool call");
         let failed = conversation_lines(&turns[1..3], "Claude", 60, now);
         assert_eq!(failed[1].to_string(), "  ✗ Bash cargo build");
 
