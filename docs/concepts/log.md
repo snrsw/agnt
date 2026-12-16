@@ -1,5 +1,8 @@
 # Update Log
 
+## 2026-12-16
+* **Update**: The [conversation pane](/ui/conversation-pane.md) now shows each tool call as one line under its message (`› Bash cargo test`; `✗` when Claude Code reports it failed; the last 3 of a run listed and the rest counted), the time of each message, and on its bottom line what the session needs from you: a held permission request, or a wait on approval or an answer. Tool calls do not count toward its 40 messages.
+
 ## 2026-12-15
 * **Update**: The mouse wheel over the [conversation pane](/ui/conversation-pane.md) now scrolls the pane instead of moving the selection. While scrolled back, the pane holds its turns still and rereads them on return to the newest. [Prompt](/ui/prompt.md) gives the gesture.
 

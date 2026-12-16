@@ -4344,10 +4344,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = app_with(&dir, vec![]);
         let key = SessionKey::new(Provider::Claude, "a");
-        let turns = vec![Turn {
-            role: crate::transcript::Role::User,
-            text: "hi".into(),
-        }];
+        let turns = vec![Turn::new(crate::transcript::Role::User, "hi")];
         let failed = || {
             Err(AdapterError::CliMissing {
                 binary: "claude".into(),

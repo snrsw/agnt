@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthStr;
 use chrono::{DateTime, Utc};
 
 use crate::app::{App, GroupHeader, InputMode, ListRow, Mode, RowHit};
-use crate::transcript::Role;
+use crate::transcript::{Role, Turn};
 use std::collections::BTreeMap;
 
 use crate::model::{RuntimeState, SessionView, TitleSource, View, WorkflowState, text};
@@ -933,13 +933,26 @@ fn draw_conversation(frame: &mut Frame, area: Rect, app: &App) {
         .title(Span::styled(" conversation ", theme::muted()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let inner = Rect {
+    let mut inner = Rect {
         x: inner.x + 1,
         width: inner.width.saturating_sub(1),
         ..inner
     };
 
+    // What the session needs from the user stays on the bottom line, under
+    // the turns, however far they are scrolled.
     let selected = app.selected.as_ref();
+    if let Some(pin) = selected.and_then(|k| needs_you(app, k)) {
+        inner.height = inner.height.saturating_sub(1);
+        let pin = text::truncate_to_width(&pin, usize::from(inner.width));
+        let at = Rect {
+            y: inner.bottom(),
+            height: 1,
+            ..inner
+        };
+        frame.render_widget(Line::styled(pin, theme::state(RuntimeState::WaitingApproval)), at);
+    }
+
     let turns = selected
         .and_then(|k| app.conversations.get(k))
         .filter(|t| !t.is_empty());
@@ -950,17 +963,7 @@ fn draw_conversation(frame: &mut Frame, area: Rect, app: &App) {
         return;
     };
     let agent = selected.map_or("agent", |k| k.provider.label());
-
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    for turn in turns {
-        let (who, style) = match turn.role {
-            Role::User => ("you", theme::accent().add_modifier(Modifier::BOLD)),
-            Role::Assistant => (agent, Style::default().add_modifier(Modifier::BOLD)),
-        };
-        lines.push(Line::raw(""));
-        lines.push(Line::from(Span::styled(who, style)));
-        lines.extend(markdown::render(&turn.text, usize::from(inner.width)));
-    }
+    let lines = conversation_lines(turns, agent, usize::from(inner.width), chrono::Local::now());
 
     // Pin the newest turn to the bottom, less what the user scrolled back.
     let para = Paragraph::new(lines).wrap(Wrap { trim: false });
@@ -976,6 +979,87 @@ fn draw_conversation(frame: &mut Frame, area: Rect, app: &App) {
     if back > 0 {
         let more = Line::styled(" ↓ newer below ", theme::muted()).right_aligned();
         frame.render_widget(more, Rect { height: 1, ..area });
+    }
+}
+
+/// The last tool calls of a run that are shown one per line. Earlier ones
+/// are counted on one line, so a long run does not bury the messages.
+const TOOL_RUN_SHOWN: usize = 3;
+
+/// The session's turns as panel lines: each message under who wrote it and
+/// when, and its tool calls one dim line each.
+fn conversation_lines(
+    turns: &[Turn],
+    agent: &str,
+    width: usize,
+    now: chrono::DateTime<chrono::Local>,
+) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut rest = turns;
+    while let Some(turn) = rest.first() {
+        if turn.role == Role::Tool {
+            let run = rest.iter().take_while(|t| t.role == Role::Tool).count();
+            let (hidden, shown) = rest[..run].split_at(run.saturating_sub(TOOL_RUN_SHOWN));
+            if !hidden.is_empty() {
+                let failed = hidden.iter().filter(|t| t.failed).count();
+                let calls = if hidden.len() == 1 { "call" } else { "calls" };
+                let mut note = format!("  … {} earlier tool {calls}", hidden.len());
+                if failed > 0 {
+                    note.push_str(&format!(", {failed} failed"));
+                }
+                lines.push(Line::styled(note, theme::muted()));
+            }
+            for t in shown {
+                let (mark, style) = if t.failed {
+                    ("✗ ", theme::state(RuntimeState::Error))
+                } else {
+                    ("› ", theme::muted())
+                };
+                let line = text::truncate_to_width(&format!("  {mark}{}", t.text), width);
+                lines.push(Line::styled(line, style));
+            }
+            rest = &rest[run..];
+            continue;
+        }
+        let (who, style) = match turn.role {
+            Role::User => ("you", theme::accent().add_modifier(Modifier::BOLD)),
+            _ => (agent, Style::default().add_modifier(Modifier::BOLD)),
+        };
+        let mut head = vec![Span::styled(who.to_string(), style)];
+        if let Some(at) = turn.at {
+            head.push(Span::styled(format!("  {}", turn_time(at, now)), theme::muted()));
+        }
+        lines.push(Line::raw(""));
+        lines.push(Line::from(head));
+        lines.extend(markdown::render(&turn.text, width));
+        rest = &rest[1..];
+    }
+    lines
+}
+
+/// A turn's local time: the clock alone today, with the date before that.
+fn turn_time(at: DateTime<Utc>, now: chrono::DateTime<chrono::Local>) -> String {
+    let at = at.with_timezone(&chrono::Local);
+    if at.date_naive() == now.date_naive() {
+        at.format("%H:%M").to_string()
+    } else {
+        at.format("%b %-d %H:%M").to_string()
+    }
+}
+
+/// What the session is waiting on the user for, if anything: the
+/// permission request agnt holds for it, or the state its tool reports.
+fn needs_you(app: &App, key: &crate::model::SessionKey) -> Option<String> {
+    if let Some(p) = app.approval_for(key) {
+        return Some(format!(
+            "Needs approval: {} · Enter to answer",
+            p.description.headline
+        ));
+    }
+    match app.selected_view().filter(|v| v.key() == key)?.state() {
+        RuntimeState::WaitingApproval => Some("Needs approval · Enter to attach and answer".into()),
+        RuntimeState::WaitingInput => Some("Waiting for your answer · Enter to attach".into()),
+        _ => None,
     }
 }
 
@@ -1920,14 +2004,8 @@ mod tests {
             vec![session("a", "Fix the auth handler", RuntimeState::Running)],
         );
         let key = app.selected.clone().unwrap();
-        let reply = |text: String| Turn {
-            role: Role::Assistant,
-            text,
-        };
-        let mut turns = vec![Turn {
-            role: Role::User,
-            text: "the oldest question".into(),
-        }];
+        let reply = |text: String| Turn::new(Role::Assistant, text);
+        let mut turns = vec![Turn::new(Role::User, "the oldest question")];
         turns.extend((0..30).map(|i| reply(format!("filler reply {i}"))));
         turns.push(reply("Fixed it.".into()));
         app.conversations.insert(key, turns);
@@ -1963,10 +2041,7 @@ mod tests {
         let key = app.selected.clone().unwrap();
         let turns = |n: usize| -> Vec<Turn> {
             (0..n)
-                .map(|i| Turn {
-                    role: Role::Assistant,
-                    text: format!("reply {i:02}"),
-                })
+                .map(|i| Turn::new(Role::Assistant, format!("reply {i:02}")))
                 .collect()
         };
         assert_eq!(app.take_conversation_request(), Some(key.clone()));
@@ -2025,6 +2100,94 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         }));
         assert_ne!(app.selected.as_ref(), Some(&key));
+    }
+
+    /// Tool calls are one dim line each, the last few of a run shown and the
+    /// rest counted; a failed one is marked. A message carries its time.
+    #[test]
+    fn tool_calls_are_folded_and_messages_carry_their_time() {
+        use chrono::TimeZone;
+        let now = chrono::Local.with_ymd_and_hms(2026, 12, 15, 18, 0, 0).unwrap();
+        let at = |h| {
+            Some(
+                chrono::Local
+                    .with_ymd_and_hms(2026, 12, 15, h, 5, 0)
+                    .unwrap()
+                    .to_utc(),
+            )
+        };
+        let tool = |s: &str, failed| Turn {
+            failed,
+            ..Turn::new(Role::Tool, s)
+        };
+        let turns = vec![
+            Turn {
+                at: at(9),
+                ..Turn::new(Role::User, "fix it")
+            },
+            tool("Read a.rs", false),
+            tool("Bash cargo build", true),
+            tool("Read b.rs", false),
+            tool("Edit b.rs", false),
+            tool("Bash cargo test", false),
+            Turn::new(Role::Assistant, "Fixed."),
+        ];
+        let text: Vec<String> = conversation_lines(&turns, "Claude", 60, now)
+            .iter()
+            .map(|l| l.to_string())
+            .collect();
+        assert_eq!(
+            text,
+            [
+                "",
+                "you  09:05",
+                "fix it",
+                "  … 2 earlier tool calls, 1 failed",
+                "  › Read b.rs",
+                "  › Edit b.rs",
+                "  › Bash cargo test",
+                "",
+                "Claude",
+                "Fixed.",
+            ]
+        );
+        let one = conversation_lines(&turns[1..5], "Claude", 60, now);
+        assert_eq!(one[0].to_string(), "  … 1 earlier tool call");
+        let failed = conversation_lines(&turns[1..3], "Claude", 60, now);
+        assert_eq!(failed[1].to_string(), "  ✗ Bash cargo build");
+
+        assert_eq!(turn_time(at(9).unwrap(), now), "09:05");
+        let earlier = chrono::Local
+            .with_ymd_and_hms(2026, 12, 3, 9, 5, 0)
+            .unwrap()
+            .to_utc();
+        assert_eq!(turn_time(earlier, now), "Dec 3 09:05");
+    }
+
+    /// A session waiting on the user says so on the pane's bottom line,
+    /// under the newest turn.
+    #[test]
+    fn a_waiting_session_pins_what_it_needs_to_the_bottom() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session("a", "Fix it", RuntimeState::WaitingInput)]);
+        let key = app.selected.clone().unwrap();
+        app.conversations.insert(
+            key,
+            (0..30)
+                .map(|i| Turn::new(Role::Assistant, format!("reply {i:02}")))
+                .collect(),
+        );
+        let out = render(&app, 140, 30);
+        let lines: Vec<&str> = out.lines().collect();
+        let pin = lines
+            .iter()
+            .position(|l| l.contains("Waiting for your answer · Enter to attach"))
+            .unwrap_or_else(|| panic!("{out}"));
+        let newest = lines.iter().position(|l| l.contains("reply 29")).unwrap();
+        assert_eq!(newest + 1, pin, "{out}");
+
+        let app = app_with(&dir, vec![session("a", "Fix it", RuntimeState::Running)]);
+        assert!(!has(&render(&app, 140, 30), "Enter to attach"));
     }
 
     #[test]
