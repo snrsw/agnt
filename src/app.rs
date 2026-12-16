@@ -128,6 +128,9 @@ const APPROVAL_SETTLE: Duration = Duration::from_millis(300);
 /// How many turns the conversation panel keeps; more than fit on screen.
 const CONVERSATION_TURNS: usize = 40;
 
+/// Lines the conversation panel moves per wheel step.
+const CONVERSATION_WHEEL_LINES: u16 = 3;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderStatus {
     pub ok: bool,
@@ -387,6 +390,14 @@ pub struct RowHit {
     pub key: SessionKey,
 }
 
+/// How far the conversation panel is scrolled back, and for which session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationScroll {
+    pub key: SessionKey,
+    /// Lines between the bottom of the panel and the newest line.
+    pub back: u16,
+}
+
 pub struct App {
     sessions: BTreeMap<SessionKey, Session>,
     metas: BTreeMap<SessionKey, SessionMeta>,
@@ -458,6 +469,13 @@ pub struct App {
     /// mapped back to the session under it. Written by the draw, which only
     /// borrows the app, hence the cell.
     pub list_hits: std::cell::RefCell<Vec<RowHit>>,
+    /// Where the conversation panel was drawn last frame, empty when it was
+    /// not, so the wheel over it scrolls it and not the list.
+    pub conversation_area: std::cell::Cell<ratatui::layout::Rect>,
+    /// Set while the panel is scrolled back from the newest turn. The draw
+    /// knows how many lines there are, so it clamps this, and clears it at
+    /// the newest turn or when another session is selected.
+    pub conversation_scroll: std::cell::RefCell<Option<ConversationScroll>>,
     /// Why the shell could not be started, if it could not.
     pub notice: Option<String>,
     /// The attach or resume being prepared off the event loop, if any.
@@ -562,6 +580,8 @@ impl App {
             pty: None,
             last_cwd_poll: None,
             list_hits: Default::default(),
+            conversation_area: Default::default(),
+            conversation_scroll: Default::default(),
             notice: None,
             opening: None,
             open_tokens: 0,
@@ -1447,10 +1467,24 @@ impl App {
         Some(key)
     }
 
+    /// Whether the user is reading back through this session's conversation.
+    /// Its turns are left as they are until they return to the newest one, so
+    /// the text does not move under them.
+    fn reading_back(&self, key: &SessionKey) -> bool {
+        self.selected.as_ref() == Some(key)
+            && self
+                .conversation_scroll
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| &s.key == key)
+    }
+
     /// The selected session's key, once each time the selection changes to it.
     pub fn take_conversation_request(&mut self) -> Option<SessionKey> {
         let key = self.selected.clone()?;
-        if self.conversation_asked.as_ref() == Some(&key) || self.conversation_reading.as_ref() == Some(&key)
+        if self.reading_back(&key)
+            || self.conversation_asked.as_ref() == Some(&key)
+            || self.conversation_reading.as_ref() == Some(&key)
         {
             return None;
         }
@@ -1514,32 +1548,48 @@ impl App {
         }
     }
 
-    /// A click selects the session under it; the wheel moves the selection.
+    /// A click selects the session under it. The wheel scrolls the
+    /// conversation panel when over it, and moves the selection elsewhere.
     /// Only while the list is in front: a dialog keeps the mouse off the
     /// rows behind it.
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
         if self.mode != Mode::Normal {
             return;
         }
+        let at = ratatui::layout::Position::new(mouse.column, mouse.row);
+        let over_conversation = self.conversation_area.get().contains(at);
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 let hit = self
                     .list_hits
                     .borrow()
                     .iter()
-                    .find(|h| {
-                        h.area
-                            .contains(ratatui::layout::Position::new(mouse.column, mouse.row))
-                    })
+                    .find(|h| h.area.contains(at))
                     .map(|h| h.key.clone());
                 if let Some(key) = hit {
                     self.selected = Some(key);
                 }
             }
+            MouseEventKind::ScrollDown if over_conversation => self.scroll_conversation(false),
+            MouseEventKind::ScrollUp if over_conversation => self.scroll_conversation(true),
             MouseEventKind::ScrollDown => self.move_selection(1),
             MouseEventKind::ScrollUp => self.move_selection(-1),
             _ => {}
         }
+    }
+
+    fn scroll_conversation(&mut self, older: bool) {
+        let Some(key) = self.selected.clone() else {
+            return;
+        };
+        let scroll = self.conversation_scroll.get_mut();
+        let back = scroll.as_ref().filter(|s| s.key == key).map_or(0, |s| s.back);
+        let back = if older {
+            back.saturating_add(CONVERSATION_WHEEL_LINES)
+        } else {
+            back.saturating_sub(CONVERSATION_WHEEL_LINES)
+        };
+        *scroll = (back > 0).then_some(ConversationScroll { key, back });
     }
 
     /// Pasted text goes, whole, wherever typing would have gone. It is never
@@ -2241,6 +2291,11 @@ impl App {
             AppEvent::Planned { .. } => {}
             AppEvent::RefreshDone => {
                 let announced = !self.refresh_quiet;
+                // Asked for by the user or on return from an attached CLI:
+                // they want the newest turn, not where they had scrolled to.
+                if announced {
+                    *self.conversation_scroll.get_mut() = None;
+                }
                 self.deleted_during_refresh.clear();
                 self.refreshing = false;
                 self.refresh_quiet = false;
@@ -2274,6 +2329,9 @@ impl App {
                     self.conversation_reading = None;
                 }
                 match result {
+                    // Read before the user scrolled back: read it again once
+                    // they return to the newest turn.
+                    Ok(_) if self.reading_back(&key) => self.conversation_asked = None,
                     Ok(turns) => {
                         self.conversations.insert(key, turns);
                     }
@@ -4515,10 +4573,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = app_with(&dir, vec![]);
         let key = SessionKey::new(Provider::Claude, "a");
-        let turns = vec![Turn {
-            role: crate::transcript::Role::User,
-            text: "hi".into(),
-        }];
+        let turns = vec![Turn::new(crate::transcript::Role::User, "hi")];
         let failed = || {
             Err(AdapterError::CliMissing {
                 binary: "claude".into(),

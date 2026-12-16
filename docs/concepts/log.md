@@ -3,6 +3,10 @@
 ## 2026-12-16
 * **Creation**: [Reply from the list](/operations/reply.md): `Ctrl+S` sends the prompt's text to the selected session without taking the terminal. Claude continues a stopped session with `claude --bg --resume`, and an idle background job after stopping it, which a dialog asks first; Codex replies through the daemon with `turn/start` or `turn/steer`. Working, waiting, interactive, or (for Codex) unloaded sessions are refused with the reason.
 * **Update**: [Capabilities](/providers/capabilities.md) gains a ninth operation, `reply`, which `agnt doctor` prints; the [Adapter](/providers/adapter.md) gains `reply`, returning `Sent` or `Confirm`. [Claude Code](/providers/claude-code.md), [Codex](/providers/codex.md), [Prompt](/ui/prompt.md) and the [conversation pane](/ui/conversation-pane.md) describe it.
+* **Update**: The [conversation pane](/ui/conversation-pane.md) now shows each tool call as one line under its message (`› Bash cargo test`; `✗` when Claude Code reports it failed; the last 3 of a run listed and the rest counted), the time of each message, and on its bottom line what the session needs from you: a held permission request, or a wait on approval or an answer. Tool calls do not count toward its 40 messages.
+
+## 2026-12-15
+* **Update**: The mouse wheel over the [conversation pane](/ui/conversation-pane.md) now scrolls the pane instead of moving the selection. While scrolled back, the pane holds its turns still and rereads them on return to the newest. [Prompt](/ui/prompt.md) gives the gesture.
 
 ## 2026-12-13
 * **Update**: [Claude Code](/providers/claude-code.md) now describes interactive sessions. Claude Code 2.1.337 lists them in `claude agents --json` without a job ID, and that one entry made agnt reject the whole Claude listing. They now show as rows (`busy` Running, `idle` Idle), and attach, stop, and delete are refused for them with a reason instead of resuming. Resume refuses one still running interactively.

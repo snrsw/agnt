@@ -35,6 +35,7 @@ The prompt at the bottom is always live: type a task and press `Enter` to start 
 | `Shift+Enter` | New line in the task (`Alt+Enter` or `Ctrl+J` on terminals that can't report Shift+Enter) |
 | `Enter` on an empty prompt | Attach to the selected session, or open its permission request (see below) |
 | `↑` `↓`, mouse wheel | Move |
+| Mouse wheel over the conversation | Scroll the conversation |
 | Click | Select the session under the pointer |
 | `←` `→`, `Home` / `End` (`Ctrl+A` / `Ctrl+E`) | Move the caret in the prompt |
 | `Ctrl+W` / `Ctrl+U` | Delete the word before the caret / clear the prompt |
