@@ -927,6 +927,14 @@ impl App {
         self.view_of(self.selected.as_ref()?)
     }
 
+    /// A session named as the list names it, for the footer: its title,
+    /// or its short id when it is no longer listed.
+    fn session_name(&self, key: &SessionKey) -> String {
+        self.view_of(key)
+            .map(|v| crate::model::text::truncate_to_width(&v.title().0, 40))
+            .unwrap_or_else(|| key.short_id())
+    }
+
     pub fn view_of(&self, key: &SessionKey) -> Option<SessionView> {
         Some(self.view(self.sessions.get(key)?))
     }
@@ -1949,11 +1957,11 @@ impl App {
 
     fn send_reply(&mut self, key: SessionKey, text: String, confirmed: bool) -> Vec<Effect> {
         if let Some(other) = &self.replying {
-            self.notice = Some(format!("still replying to {}", other.qualified()));
+            self.notice = Some(format!("still replying to {}", self.session_name(other)));
             return Vec::new();
         }
         let cwd = self.session_cwd(&key);
-        self.notice = Some(format!("replying to {}…", key.qualified()));
+        self.notice = Some(format!("replying to {}…", self.session_name(&key)));
         self.replying = Some(key.clone());
         vec![Effect::Reply {
             key,
@@ -1977,7 +1985,7 @@ impl App {
                 if self.draft.buffer.trim() == text {
                     self.draft.clear();
                 }
-                self.notice = Some(format!("{}: {note}", key.qualified()));
+                self.notice = Some(format!("reply to {}: {note}", self.session_name(&key)));
                 if self.selected.as_ref() == Some(&key) {
                     self.conversation_asked = None;
                 }
@@ -2954,6 +2962,12 @@ mod tests {
         assert!(matches!(&effects[..], [Effect::Refresh]), "{effects:?}");
         assert!(app.draft.buffer.is_empty());
         assert_eq!(app.take_conversation_request(), Some(k.clone()), "read again");
+        let notice = app.footer_notice().unwrap();
+        let title = app.view_of(&k).unwrap().title().0;
+        assert!(
+            notice.contains(&title) && !notice.contains(&k.qualified()),
+            "{notice}"
+        );
     }
 
     /// A reply that must stop the session first asks, and only Enter sends it.
