@@ -1,6 +1,6 @@
 [package]
 name = "agnt"
-version = "0.0.8"
+version = "0.0.9"
 edition = "2024"
 description = "TUI for managing local Claude Code and Codex sessions"
 repository = "https://github.com/snrsw/agnt"
