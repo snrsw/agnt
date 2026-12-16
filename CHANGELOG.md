@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.0.9](https://github.com/snrsw/agnt/compare/0.0.8...0.0.9) - 2026-12-16
+
+### Other Changes
+- 🐛(release): keep the crate version in step with the release tag by @snrsw in https://github.com/snrsw/agnt/pull/45
+- ✨(codex): observe, attach and stop through the Codex daemon by @snrsw in https://github.com/snrsw/agnt/pull/43
+- 🐛(ui): scroll the conversation pane with the wheel over it by @snrsw in https://github.com/snrsw/agnt/pull/47
+- ✨(ui): show tool calls, times and what the session needs in the conversation pane by @snrsw in https://github.com/snrsw/agnt/pull/48
+- ✨(reply): send the prompt's text to the selected session with Ctrl+S by @snrsw in https://github.com/snrsw/agnt/pull/49
+
 ## [0.0.8](https://github.com/snrsw/agnt/compare/0.0.7...0.0.8) - 2026-12-13
 
 ### Other Changes
