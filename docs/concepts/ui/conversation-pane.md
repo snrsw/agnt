@@ -4,7 +4,7 @@ title: Conversation pane
 description: The selected session's recent turns, read from the files each tool already writes.
 resource: https://github.com/snrsw/agnt/blob/main/src/transcript.rs
 tags: [ui]
-generated: { by: claude-opus-5-5, at: 2026-10-18T00:00:00Z }
+generated: { by: claude-opus-5-5, at: 2026-12-15T00:00:00Z }
 sources:
   - id: transcript-rs
     resource: https://github.com/snrsw/agnt/blob/main/src/transcript.rs
@@ -25,6 +25,13 @@ sources:
 Beside the list, the pane shows the last 40 user and assistant turns of the selected [session](/model/session.md). It is read-only; to reply, [attach or resume](/operations/attach-and-resume.md).
 
 The turns are read when the session is selected. They are read again after a refresh of the list when they may have grown: the session is working, its state changed since the last read (the turn it wrote on finishing or on starting to wait for you), or the refresh was asked for, by `Ctrl+R` or on return from an attached CLI. The timer's refreshes leave a waiting or idle session's file alone. One read of a session runs at a time, and a re-read that fails keeps the turns already shown.[^app-rs]
+
+# Scrolling
+
+The pane opens at the newest turn. The mouse wheel over it scrolls the pane only, never the session list; anywhere else the wheel moves the selection.[^app-rs]
+
+* While scrolled back, the pane shows `↓ newer below` and its turns are not read again, so the text does not move under the reader.
+* It returns to the newest turn and catches up when the user scrolls to the bottom, selects another session, or asks for a refresh (`Ctrl+R`, or coming back from an attached CLI).
 
 # How a turn is drawn
 

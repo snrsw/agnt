@@ -167,6 +167,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
         draw_conversation(frame, panel, app);
     } else {
         draw_table(frame, body, app);
+        // Not on screen, so nothing is under the wheel or being read.
+        app.conversation_area.set(Rect::default());
+        *app.conversation_scroll.borrow_mut() = None;
     }
     if shell_open {
         draw_shell(frame, compose, app, shell_rows.unwrap_or(0));
@@ -920,8 +923,10 @@ fn draw_table(frame: &mut Frame, area: Rect, app: &App) {
 /// its detail line before the panel would show anything useful.
 const PANEL_MIN_WIDTH: u16 = 130;
 
-/// The selected session's recent turns, newest at the bottom.
+/// The selected session's recent turns, newest at the bottom unless the user
+/// scrolled back.
 fn draw_conversation(frame: &mut Frame, area: Rect, app: &App) {
+    app.conversation_area.set(area);
     let block = Block::default()
         .borders(Borders::LEFT)
         .border_style(theme::rule())
@@ -941,6 +946,7 @@ fn draw_conversation(frame: &mut Frame, area: Rect, app: &App) {
     let Some(turns) = turns else {
         let note = Paragraph::new(Span::styled("No conversation to show.", theme::muted()));
         frame.render_widget(note, inner);
+        *app.conversation_scroll.borrow_mut() = None;
         return;
     };
     let agent = selected.map_or("agent", |k| k.provider.label());
@@ -956,10 +962,21 @@ fn draw_conversation(frame: &mut Frame, area: Rect, app: &App) {
         lines.extend(markdown::render(&turn.text, usize::from(inner.width)));
     }
 
-    // Pin the newest turn to the bottom: scroll past whatever does not fit.
+    // Pin the newest turn to the bottom, less what the user scrolled back.
     let para = Paragraph::new(lines).wrap(Wrap { trim: false });
     let total = u16::try_from(para.line_count(inner.width)).unwrap_or(u16::MAX);
-    frame.render_widget(para.scroll((total.saturating_sub(inner.height), 0)), inner);
+    let bottom = total.saturating_sub(inner.height);
+    let mut scroll = app.conversation_scroll.borrow_mut();
+    *scroll = scroll.take().filter(|s| Some(&s.key) == selected && bottom > 0);
+    let back = scroll.as_mut().map_or(0, |s| {
+        s.back = s.back.min(bottom);
+        s.back
+    });
+    frame.render_widget(para.scroll((bottom - back, 0)), inner);
+    if back > 0 {
+        let more = Line::styled(" ↓ newer below ", theme::muted()).right_aligned();
+        frame.render_widget(more, Rect { height: 1, ..area });
+    }
 }
 
 /// One line of keys for what you are doing now, and nothing else unless
@@ -1925,6 +1942,89 @@ mod tests {
 
         let narrow = render(&app, 120, 30);
         assert!(!has(&narrow, "Fixed it."), "{narrow}");
+    }
+
+    /// The wheel over the conversation scrolls it and leaves the selection
+    /// alone; over the list it moves the selection. Turns read meanwhile wait
+    /// until the user is back at the newest one.
+    #[test]
+    fn the_wheel_scrolls_the_conversation_only_when_over_it() {
+        use crate::app::AppEvent;
+        use crate::transcript::Turn;
+        use crossterm::event::{Event, KeyModifiers, MouseEvent, MouseEventKind};
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(
+            &dir,
+            vec![
+                session("a", "First", RuntimeState::Running),
+                session("b", "Second", RuntimeState::Running),
+            ],
+        );
+        let key = app.selected.clone().unwrap();
+        let turns = |n: usize| -> Vec<Turn> {
+            (0..n)
+                .map(|i| Turn {
+                    role: Role::Assistant,
+                    text: format!("reply {i:02}"),
+                })
+                .collect()
+        };
+        assert_eq!(app.take_conversation_request(), Some(key.clone()));
+        app.conversations.insert(key.clone(), turns(30));
+        let wheel = |app: &mut App, kind, column, times| {
+            for _ in 0..times {
+                app.handle_event(Event::Mouse(MouseEvent {
+                    kind,
+                    column,
+                    row: 10,
+                    modifiers: KeyModifiers::NONE,
+                }));
+            }
+            render(app, 140, 30)
+        };
+        let (up, down) = (MouseEventKind::ScrollUp, MouseEventKind::ScrollDown);
+        let out = render(&app, 140, 30);
+        assert!(has(&out, "reply 29") && !has(&out, "newer below"), "{out}");
+
+        // Far past the oldest turn, which stays at the top.
+        let out = wheel(&mut app, up, 100, 200);
+        assert_eq!(app.selected.as_ref(), Some(&key));
+        assert!(has(&out, "reply 00") && has(&out, "newer below"), "{out}");
+
+        // A read that lands now does not move the text, and none is started.
+        app.absorb(AppEvent::Conversed {
+            key: key.clone(),
+            result: Ok(turns(31)),
+        });
+        assert_eq!(render(&app, 140, 30), out);
+        assert_eq!(app.take_conversation_request(), None);
+
+        // The overshoot was clamped, so one step down already moves.
+        assert_ne!(wheel(&mut app, down, 100, 1), out);
+        let out = wheel(&mut app, down, 100, 200);
+        assert!(has(&out, "reply 29") && !has(&out, "newer below"), "{out}");
+        assert_eq!(app.selected.as_ref(), Some(&key));
+        assert_eq!(app.take_conversation_request(), Some(key.clone()));
+
+        // Over the list it moves the selection; the next conversation starts
+        // at its newest turn.
+        wheel(&mut app, up, 100, 3);
+        wheel(&mut app, down, 5, 1);
+        assert_ne!(app.selected.as_ref(), Some(&key));
+        let out = wheel(&mut app, up, 5, 1);
+        assert_eq!(app.selected.as_ref(), Some(&key));
+        assert!(has(&out, "reply 29"), "{out}");
+
+        // Too narrow for the panel, the same spot is the list.
+        wheel(&mut app, up, 100, 1);
+        let _ = render(&app, 120, 30);
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: down,
+            column: 100,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_ne!(app.selected.as_ref(), Some(&key));
     }
 
     #[test]
