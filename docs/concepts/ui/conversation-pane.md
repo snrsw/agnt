@@ -1,10 +1,10 @@
 ---
 type: View
 title: Conversation pane
-description: The selected session's recent turns, read from the files each tool already writes.
+description: The selected session's recent messages and tool calls, read from the files each tool already writes, and what it needs from you.
 resource: https://github.com/snrsw/agnt/blob/main/src/transcript.rs
 tags: [ui]
-generated: { by: claude-opus-5-5, at: 2026-12-15T00:00:00Z }
+generated: { by: claude-opus-5-5, at: 2026-12-16T00:00:00Z }
 sources:
   - id: transcript-rs
     resource: https://github.com/snrsw/agnt/blob/main/src/transcript.rs
@@ -22,9 +22,17 @@ sources:
 
 # What it shows
 
-Beside the list, the pane shows the last 40 user and assistant turns of the selected [session](/model/session.md). It is read-only; to reply, [attach or resume](/operations/attach-and-resume.md).
+Beside the list, the pane shows the last 40 user and assistant messages of the selected [session](/model/session.md), with the tool calls between them. It is read-only; to reply, [attach or resume](/operations/attach-and-resume.md).
 
 The turns are read when the session is selected. They are read again after a refresh of the list when they may have grown: the session is working, its state changed since the last read (the turn it wrote on finishing or on starting to wait for you), or the refresh was asked for, by `Ctrl+R` or on return from an attached CLI. The timer's refreshes leave a waiting or idle session's file alone. One read of a session runs at a time, and a re-read that fails keeps the turns already shown.[^app-rs]
+
+| Part | Shows |
+|---|---|
+| Message | Who wrote it (`you` or the agent) and when: the time today, the date and time before that, in local time. Then the text. |
+| Tool call | One dim line under the message, the tool and what it acted on (`› Bash cargo test`, `› Edit src/app.rs`). A call Claude Code reports as failed is marked `✗`. Of a run of calls, the last 3 are listed and the earlier ones counted (`… 12 earlier tool calls, 1 failed`). |
+| Bottom line | What the session needs from you, kept below the turns however far they are scrolled: the permission request agnt holds (`Needs approval: Bash cargo test · Enter to answer`), or a session waiting on approval or an answer in its own terminal. |
+
+Tool calls do not count toward the 40, so a long run of them cannot push the messages out. Thinking, tool output, and diffs are not shown; attaching shows them.[^transcript-rs][^app-rs]
 
 # Scrolling
 
@@ -55,7 +63,7 @@ A session that moved into a worktree keeps its file under another project direct
 
 # Tolerant parsing
 
-* Only user and assistant text is kept. Messages the tools inject on the user's side (command wrappers, reminders, environment blocks) are dropped.
+* User and assistant text is kept, and each tool call as one line. A Codex `exec` script is named by the first tool it calls and that tool's command; an `apply_patch` by the first file it changes. Only Claude Code says whether a call failed. Messages the tools inject on the user's side (command wrappers, reminders, environment blocks) are dropped.
 * An unknown record is skipped, so a newer file format gives fewer turns instead of an error.
 * Reading is done in the background; reading a whole conversation is limited to this pane, never the list.[^adr-0001]
 
