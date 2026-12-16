@@ -4,7 +4,7 @@ title: Capabilities
 description: Per-operation support with a reason, so an unsupported operation is never reported as success.
 resource: https://github.com/snrsw/agnt/blob/main/src/model/capability.rs
 tags: [providers]
-generated: { by: claude-opus-5-5, at: 2026-10-18T00:00:00Z }
+generated: { by: claude-opus-5-5, at: 2026-12-16T00:00:00Z }
 sources:
   - id: capability-rs
     resource: https://github.com/snrsw/agnt/blob/main/src/model/capability.rs
@@ -22,9 +22,9 @@ sources:
 
 # Rule
 
-Each [adapter](/providers/adapter.md) reports, for each of eight operations, `Supported`, `SupportedAs { note }`, or `Unsupported { reason }`.[^capability-rs] `SupportedAs` is supported, with a note saying what the operation means for that provider when that is narrower than its name. **An unsupported operation fails with its reason; it is never reported as success.**
+Each [adapter](/providers/adapter.md) reports, for each of nine operations, `Supported`, `SupportedAs { note }`, or `Unsupported { reason }`.[^capability-rs] `SupportedAs` is supported, with a note saying what the operation means for that provider when that is narrower than its name. **An unsupported operation fails with its reason; it is never reported as success.**
 
-Operations: discover, observe, preview, start, attach, resume, stop, delete.
+Operations: discover, observe, preview, start, attach, resume, reply, stop, delete.
 
 # Where the reasons show
 
@@ -43,6 +43,7 @@ Operations: discover, observe, preview, start, attach, resume, stop, delete.
 | start | Supported | Supported |
 | attach | Supported | Supported, while the Codex daemon has the thread loaded |
 | resume | Supported | Supported |
+| reply | Supported: continues a stopped or idle session in the background; refused while it works or waits | Supported, while the Codex daemon has the thread loaded |
 | stop | Supported | Supported: interrupts the current turn only |
 | delete | Supported | Supported |
 

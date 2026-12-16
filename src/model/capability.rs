@@ -9,18 +9,20 @@ pub enum Operation {
     Start,
     Attach,
     Resume,
+    Reply,
     Stop,
     Delete,
 }
 
 impl Operation {
-    pub const ALL: [Operation; 8] = [
+    pub const ALL: [Operation; 9] = [
         Operation::Discover,
         Operation::Observe,
         Operation::Preview,
         Operation::Start,
         Operation::Attach,
         Operation::Resume,
+        Operation::Reply,
         Operation::Stop,
         Operation::Delete,
     ];
@@ -33,6 +35,7 @@ impl Operation {
             Operation::Start => "start",
             Operation::Attach => "attach",
             Operation::Resume => "resume",
+            Operation::Reply => "reply",
             Operation::Stop => "stop",
             Operation::Delete => "delete",
         }
@@ -81,6 +84,9 @@ pub struct Capabilities {
     pub start: Support,
     pub attach: Support,
     pub resume: Support,
+    /// Send the user's text into a session from the list, without taking
+    /// the terminal.
+    pub reply: Support,
     pub stop: Support,
     pub delete: Support,
 }
@@ -96,6 +102,7 @@ impl Capabilities {
             start: Support::unsupported(reason.clone()),
             attach: Support::unsupported(reason.clone()),
             resume: Support::unsupported(reason.clone()),
+            reply: Support::unsupported(reason.clone()),
             stop: Support::unsupported(reason.clone()),
             delete: Support::unsupported(reason),
         }
@@ -109,6 +116,7 @@ impl Capabilities {
             Operation::Start => &self.start,
             Operation::Attach => &self.attach,
             Operation::Resume => &self.resume,
+            Operation::Reply => &self.reply,
             Operation::Stop => &self.stop,
             Operation::Delete => &self.delete,
         }

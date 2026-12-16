@@ -1,5 +1,9 @@
 # Update Log
 
+## 2026-12-16
+* **Creation**: [Reply from the list](/operations/reply.md): `Ctrl+S` sends the prompt's text to the selected session without taking the terminal. Claude continues a stopped session with `claude --bg --resume`, and an idle background job after stopping it, which a dialog asks first; Codex replies through the daemon with `turn/start` or `turn/steer`. Working, waiting, interactive, or (for Codex) unloaded sessions are refused with the reason.
+* **Update**: [Capabilities](/providers/capabilities.md) gains a ninth operation, `reply`, which `agnt doctor` prints; the [Adapter](/providers/adapter.md) gains `reply`, returning `Sent` or `Confirm`. [Claude Code](/providers/claude-code.md), [Codex](/providers/codex.md), [Prompt](/ui/prompt.md) and the [conversation pane](/ui/conversation-pane.md) describe it.
+
 ## 2026-12-13
 * **Update**: [Claude Code](/providers/claude-code.md) now describes interactive sessions. Claude Code 2.1.337 lists them in `claude agents --json` without a job ID, and that one entry made agnt reject the whole Claude listing. They now show as rows (`busy` Running, `idle` Idle), and attach, stop, and delete are refused for them with a reason instead of resuming. Resume refuses one still running interactively.
 

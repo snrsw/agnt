@@ -22,7 +22,8 @@ use crate::model::{
     session::sort_views,
 };
 use crate::providers::{
-    Adapter, AdapterError, AttachPlan, Discovery, RuntimeUpdate, StartOutcome, StartRequest,
+    Adapter, AdapterError, AttachPlan, Discovery, ReplyOutcome, ReplyRequest, RuntimeUpdate, StartOutcome,
+    StartRequest,
 };
 use crate::shell::{self, PtyShell};
 use crate::storage::{self, CacheStore, MetadataStore, Paths};
@@ -69,6 +70,12 @@ pub enum AppEvent {
         /// The token `begin_opening` gave this open.
         token: u64,
         result: Result<AttachPlan, AdapterError>,
+    },
+    /// What `reply` returned for `key`, which was sent `text`.
+    Replied {
+        key: SessionKey,
+        text: String,
+        result: Result<ReplyOutcome, AdapterError>,
     },
     /// The embedded shell wrote to its screen. Carries nothing: the screen
     /// itself lives behind the shell's own lock, and this only says "redraw".
@@ -153,6 +160,13 @@ pub enum Mode {
     /// `n` denies, Enter answers it in the session instead.
     Approval {
         id: u64,
+    },
+    /// A reply that has to change the session first, such as stopping an
+    /// idle Claude job, says what and waits for Enter.
+    ReplyConfirm {
+        key: SessionKey,
+        text: String,
+        question: String,
     },
     QuitConfirm,
     Message(String),
@@ -287,6 +301,11 @@ pub enum Effect {
     Attach(SessionKey),
     Resume(SessionKey),
     Delete(SessionKey),
+    /// Send text into a session from the list.
+    Reply {
+        key: SessionKey,
+        request: ReplyRequest,
+    },
     Start {
         provider: Provider,
         request: StartRequest,
@@ -448,6 +467,9 @@ pub struct App {
     /// "opening …" or why an open was dropped, shown in the footer over
     /// `notice` without replacing it.
     opening_note: Option<String>,
+    /// The session a reply is on its way to. One at a time, so a second
+    /// Ctrl+S cannot send the same text twice.
+    replying: Option<SessionKey>,
     /// When the last key of a run of Backspace / Delete presses that began by
     /// erasing prompt text landed. Holding the key down repeats it, and the
     /// repeats must not spill over into deleting the selected session once
@@ -544,6 +566,7 @@ impl App {
             opening: None,
             open_tokens: 0,
             opening_note: None,
+            replying: None,
             erase_run: None,
             workspaces: Workspaces::default(),
             inferred: InferredLinks::default(),
@@ -1681,6 +1704,20 @@ impl App {
                     _ => Vec::new(),
                 }
             }
+            Mode::ReplyConfirm {
+                key: target, text, ..
+            } => match key.code {
+                KeyCode::Enter | KeyCode::Char('y') => {
+                    self.mode = Mode::Normal;
+                    self.send_reply(target, text, true)
+                }
+                KeyCode::Esc | KeyCode::Char('n') => {
+                    self.mode = Mode::Normal;
+                    self.notice = Some("reply not sent; it is still in the prompt".into());
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            },
             Mode::QuitConfirm => match key.code {
                 KeyCode::Enter => {
                     self.should_quit = true;
@@ -1851,6 +1888,7 @@ impl App {
                 self.ensure_selection();
             }
             KeyCode::Char('f') if ctrl => self.mode = Mode::Search,
+            KeyCode::Char('s') if ctrl => return self.reply_selected(),
             KeyCode::Char('r') if ctrl => {
                 self.workspaces.expire();
                 self.inferred.expire();
@@ -1892,6 +1930,72 @@ impl App {
                 Vec::new()
             }
         }
+    }
+
+    /// Ctrl+S: send what the prompt holds to the selected session.
+    fn reply_selected(&mut self) -> Vec<Effect> {
+        let text = self.draft.buffer.trim().to_string();
+        let Some(key) = self.selected.clone() else {
+            self.notice = Some("select a session to reply to".into());
+            return Vec::new();
+        };
+        if text.is_empty() {
+            self.notice =
+                Some("type a reply in the prompt, then ctrl+s sends it to the selected session".into());
+            return Vec::new();
+        }
+        self.send_reply(key, text, false)
+    }
+
+    fn send_reply(&mut self, key: SessionKey, text: String, confirmed: bool) -> Vec<Effect> {
+        if let Some(other) = &self.replying {
+            self.notice = Some(format!("still replying to {}", other.qualified()));
+            return Vec::new();
+        }
+        let cwd = self.session_cwd(&key);
+        self.notice = Some(format!("replying to {}…", key.qualified()));
+        self.replying = Some(key.clone());
+        vec![Effect::Reply {
+            key,
+            request: ReplyRequest { text, cwd, confirmed },
+        }]
+    }
+
+    /// What came of a reply. Sent: the prompt is cleared if it still holds
+    /// the text, and the session is read again. Anything else keeps the text.
+    fn apply_replied(
+        &mut self,
+        key: SessionKey,
+        text: String,
+        result: Result<ReplyOutcome, AdapterError>,
+    ) -> Vec<Effect> {
+        if self.replying.as_ref() == Some(&key) {
+            self.replying = None;
+        }
+        match result {
+            Ok(ReplyOutcome::Sent { note }) => {
+                if self.draft.buffer.trim() == text {
+                    self.draft.clear();
+                }
+                self.notice = Some(format!("{}: {note}", key.qualified()));
+                if self.selected.as_ref() == Some(&key) {
+                    self.conversation_asked = None;
+                }
+                return vec![Effect::Refresh];
+            }
+            Ok(ReplyOutcome::Confirm { question }) if self.mode == Mode::Normal => {
+                self.notice = None;
+                self.mode = Mode::ReplyConfirm { key, text, question };
+            }
+            Ok(ReplyOutcome::Confirm { .. }) => {
+                self.notice = Some("the reply needs your go-ahead first; press ctrl+s again".into());
+            }
+            Err(e) => {
+                self.notice = None;
+                self.mode = Mode::Message(format!("{}: reply not sent: {e}", key.provider.label()));
+            }
+        }
+        Vec::new()
     }
 
     /// Turn the bar's contents into a start request. An empty task is refused
@@ -2026,6 +2130,9 @@ impl App {
             // it must not follow it once it exits.
             self.cancel_opening("a new session took the terminal");
             return vec![Effect::RunPlan(Box::new(plan))];
+        }
+        if let AppEvent::Replied { key, text, result } = event {
+            return self.apply_replied(key, text, result);
         }
         if let AppEvent::Planned { key, token, result } = event {
             return match result {
@@ -2175,6 +2282,8 @@ impl App {
                 result,
             } => self.apply_started(provider, cwd, result),
             AppEvent::Deleted { key, result } => self.apply_deleted(key, result),
+            // `absorb` takes these, since a sent reply asks for a refresh.
+            AppEvent::Replied { .. } => {}
             // The shell drew; the next frame picks the screen up.
             AppEvent::ShellDrew => {}
             AppEvent::WorkspaceRead { cwd, git, took } => self.workspaces.apply_read(&cwd, git, took),
@@ -2635,6 +2744,19 @@ pub async fn run_tui(paths: Paths, adapters: Vec<Arc<dyn Adapter>>) -> anyhow::R
                         AppEvent::Deleted { key, result }
                     });
                 }
+                Effect::Reply { key, request } => {
+                    if adapter_for(&adapters, key.provider).is_none() {
+                        app.replying = None;
+                        app.notice = None;
+                        app.mode = Mode::Message(format!("no adapter for {}", key.provider.label()));
+                        continue;
+                    }
+                    spawn_adapter_call(&adapters, key.provider, &ev_tx, |a| async move {
+                        let text = request.text.clone();
+                        let result = a.reply(&key, request).await;
+                        AppEvent::Replied { key, text, result }
+                    });
+                }
                 Effect::RunPlan(plan) => {
                     app.cancel_opening("a new session took the terminal");
                     app.mode = Mode::Message(plan.note.clone());
@@ -2775,6 +2897,99 @@ mod tests {
             Ok(vec![observed("z", RuntimeState::Idle)]),
         );
         assert_eq!(app.sessions.len(), 2);
+    }
+
+    fn replied(k: &SessionKey, text: &str, result: Result<ReplyOutcome, AdapterError>) -> AppEvent {
+        AppEvent::Replied {
+            key: k.clone(),
+            text: text.into(),
+            result,
+        }
+    }
+
+    /// Ctrl+S sends the prompt's text to the selected row, once; a sent
+    /// reply clears the prompt and refreshes, a refused one keeps the text.
+    #[test]
+    fn ctrl_s_replies_to_the_selected_session_with_the_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session(Provider::Codex, "a", RuntimeState::Idle)]);
+        let k = SessionKey::new(Provider::Codex, "a");
+        app.selected = Some(k.clone());
+
+        // Nothing typed: nothing sent, and the footer says how.
+        assert!(app.handle_key(ctrl('s')).is_empty());
+        assert!(app.footer_notice().unwrap().contains("type a reply"));
+
+        for c in "run the tests".chars() {
+            app.handle_key(key(c));
+        }
+        let effects = app.handle_key(ctrl('s'));
+        assert!(
+            matches!(&effects[..], [Effect::Reply { key, request }]
+                if key == &k && request.text == "run the tests" && !request.confirmed
+                    && request.cwd == std::path::Path::new("/tmp/proj")),
+            "{effects:?}"
+        );
+        assert!(app.footer_notice().unwrap().contains("replying"));
+        // A second press while it is on its way sends nothing.
+        assert!(app.handle_key(ctrl('s')).is_empty());
+        assert_eq!(app.draft.buffer, "run the tests", "kept until it is sent");
+
+        let err = AdapterError::Unsupported {
+            provider: Provider::Codex,
+            operation: crate::model::Operation::Reply,
+            reason: "answer its request first".into(),
+        };
+        assert!(app.absorb(replied(&k, "run the tests", Err(err))).is_empty());
+        assert!(matches!(&app.mode, Mode::Message(m) if m.contains("answer its request first")));
+        assert_eq!(
+            app.draft.buffer, "run the tests",
+            "a refused reply keeps the text"
+        );
+
+        app.mode = Mode::Normal;
+        assert_eq!(app.handle_key(ctrl('s')).len(), 1);
+        let sent = Ok(ReplyOutcome::Sent { note: "sent".into() });
+        let effects = app.absorb(replied(&k, "run the tests", sent));
+        assert!(matches!(&effects[..], [Effect::Refresh]), "{effects:?}");
+        assert!(app.draft.buffer.is_empty());
+        assert_eq!(app.take_conversation_request(), Some(k.clone()), "read again");
+    }
+
+    /// A reply that must stop the session first asks, and only Enter sends it.
+    #[test]
+    fn a_reply_that_stops_the_session_asks_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(&dir, vec![session(Provider::Claude, "a", RuntimeState::Idle)]);
+        let k = SessionKey::new(Provider::Claude, "a");
+        app.selected = Some(k.clone());
+        for c in "go on".chars() {
+            app.handle_key(key(c));
+        }
+        app.handle_key(ctrl('s'));
+        let ask = || {
+            Ok(ReplyOutcome::Confirm {
+                question: "Replying stops it".into(),
+            })
+        };
+        app.absorb(replied(&k, "go on", ask()));
+        assert!(matches!(&app.mode, Mode::ReplyConfirm { question, .. } if question.contains("stops it")));
+
+        // Esc backs out and keeps the text.
+        assert!(app.handle_key(code(KeyCode::Esc)).is_empty());
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.draft.buffer, "go on");
+
+        app.handle_key(ctrl('s'));
+        app.absorb(replied(&k, "go on", ask()));
+        // Other keys do nothing; Enter sends it, confirmed.
+        assert!(app.handle_key(key('x')).is_empty());
+        let effects = app.handle_key(code(KeyCode::Enter));
+        assert!(
+            matches!(&effects[..], [Effect::Reply { request, .. }] if request.confirmed && request.text == "go on"),
+            "{effects:?}"
+        );
+        assert_eq!(app.mode, Mode::Normal);
     }
 
     fn plan_for(id: &str) -> AttachPlan {

@@ -1007,7 +1007,7 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         // is the one that comes back.
         InputMode::Shell => "shift-tab back to the list · the shell has every other key",
         InputMode::Task if !app.draft.buffer.trim().is_empty() => {
-            "enter to start · shift-enter for a new line · tab for agent · esc to clear"
+            "enter to start · ctrl+s to reply to the selected session · shift-enter for a new line · tab for agent · esc to clear"
         }
         InputMode::Task
             if app
@@ -1152,6 +1152,7 @@ fn draw_dialog(frame: &mut Frame, area: Rect, app: &App) {
                 "shift+enter     new line in the task (also alt+enter, ctrl+j)".into(),
                 "up / down       move".into(),
                 "left / right    move the caret in the prompt; home / end (ctrl+a / ctrl+e) jump".into(),
+                "ctrl+s          send the prompt's text to the selected session instead".into(),
                 "tab             the new session's agent".into(),
                 "shift-tab       put your shell in the text area, and come back from it".into(),
                 "                it is a real terminal: completion, abbreviations and history".into(),
@@ -1219,6 +1220,23 @@ fn draw_dialog(frame: &mut Frame, area: Rect, app: &App) {
             "Permission request",
             approval_dialog(app, *id, usize::from(width.saturating_sub(2)), area.height).0,
         ),
+        Mode::ReplyConfirm { key, text: reply, question } => {
+            let inner = usize::from(width.saturating_sub(2));
+            let mut lines = match app.view_of(key) {
+                Some(v) => vec![
+                    text::truncate_to_width(&v.title().0, inner),
+                    format!("{} · {} · {}", key.provider.label(), v.state_label(), v.repo()),
+                ],
+                None => vec![format!("target: {}", key.qualified())],
+            };
+            lines.push(question.clone());
+            lines.push(text::truncate_to_width(
+                &format!("Reply: {}", reply.lines().next().unwrap_or_default()),
+                inner,
+            ));
+            lines.push("Enter: stop it and send   Esc: back (the reply stays in the prompt)".into());
+            ("Reply", lines)
+        }
         Mode::QuitConfirm => (
             "Leave the list",
             vec![app.quit_note(), "Enter: quit   Esc: back".into()],
