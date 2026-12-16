@@ -35,7 +35,8 @@ use serde::Deserialize;
 use super::codex_app::{self, AppServerError, Limits};
 use super::process::{find_in_path, run, version_of};
 use super::{
-    Adapter, AdapterError, AttachPlan, Discovery, RuntimeUpdate, StartOutcome, StartRequest, StopResult,
+    Adapter, AdapterError, AttachPlan, Discovery, ReplyOutcome, ReplyRequest, RuntimeUpdate, StartOutcome,
+    StartRequest, StopResult,
 };
 use crate::model::{
     Capabilities, Operation, Origin, Provider, Runtime, RuntimeHandle, RuntimeState, Session, SessionKey,
@@ -86,6 +87,17 @@ pub const STOP_NOTE: &str = "interrupts the current turn; the session stays open
 /// Why stop cannot act on a thread the daemon does not hold.
 pub const STOP_NOT_IN_DAEMON_REASON: &str =
     "this thread is not running in the Codex daemon; interrupt it in the terminal it runs in";
+
+/// What a reply means for Codex, as `agnt doctor` says it.
+pub const REPLY_NOTE: &str = "only while the Codex daemon runs the session";
+
+/// Why a reply cannot go to a thread the daemon does not hold. Resuming it
+/// to send the text could run it next to a `--no-daemon` terminal.
+pub const REPLY_NOT_IN_DAEMON_REASON: &str = "this thread is not running in the Codex daemon; \
+     if it runs in another terminal, reply there, otherwise resume it (Enter on an empty prompt)";
+
+/// Why a reply is refused while the thread waits on an answer.
+pub const REPLY_WAITING_REASON: &str = "it is waiting on an approval or an answer; answer its request first";
 
 /// Why `preview` is unsupported: the rollout transcript is read for the
 /// conversation pane (`conversation`), and no row excerpt is taken from it.
@@ -486,6 +498,7 @@ impl Adapter for CodexAdapter {
             start: Support::Supported,
             attach: Support::supported_as(ATTACH_NOTE),
             resume: Support::Supported,
+            reply: Support::supported_as(REPLY_NOTE),
             stop: Support::supported_as(STOP_NOTE),
             delete: Support::Supported,
         }
@@ -623,6 +636,46 @@ impl Adapter for CodexAdapter {
             cwd: Some(cwd.to_path_buf()),
             note: "Reopening the saved conversation. Codex cannot say whether this thread is still running elsewhere, so check before you send a turn.".into(),
         })
+    }
+
+    /// Send the text through the daemon: a new turn on an idle thread, or
+    /// more input for the turn in progress. A thread the daemon does not
+    /// hold is refused rather than resumed, and so is one waiting on an
+    /// approval or an answer, which the text would not give.
+    async fn reply(&self, key: &SessionKey, req: ReplyRequest) -> Result<ReplyOutcome, AdapterError> {
+        self.bin(Operation::Reply)?;
+        let Some((mut conn, true)) = self.daemon_holding(key, Operation::Reply).await? else {
+            return Err(self.unsupported(Operation::Reply, REPLY_NOT_IN_DAEMON_REASON));
+        };
+        let id = key.native_session_id.as_str();
+        let text = req.text.trim();
+        let fail = |e| self.daemon_error(Operation::Reply, e);
+        let status = conn.read_thread(id).await.map_err(fail)?.status;
+        let sent = match status.runtime_state() {
+            Some(RuntimeState::WaitingApproval | RuntimeState::WaitingInput) => {
+                Err(self.unsupported(Operation::Reply, REPLY_WAITING_REASON))
+            }
+            Some(RuntimeState::Idle | RuntimeState::Running) => {
+                match conn.active_turn(id).await.map_err(fail)? {
+                    Some(turn) => conn
+                        .steer(id, &turn, text)
+                        .await
+                        .map_err(fail)
+                        .map(|()| format!("added to turn {turn}, which Codex is working on")),
+                    None => conn
+                        .start_turn(id, text)
+                        .await
+                        .map_err(fail)
+                        .map(|()| "sent; Codex is working on it".to_string()),
+                }
+            }
+            _ => Err(self.unsupported(
+                Operation::Reply,
+                &format!("the Codex daemon reports the thread as {}", status.describe()),
+            )),
+        };
+        conn.close().await;
+        sent.map(|note| ReplyOutcome::Sent { note })
     }
 
     /// Interrupt the turn in progress. The session stays open: Codex has no
@@ -1045,6 +1098,9 @@ mod tests {
                         json!({"data": [{"id": "turn-7", "status": status, "items": []}], "nextCursor": null})
                     }
                     "turn/interrupt" if interrupt => json!({}),
+                    "turn/start" | "turn/steer" => {
+                        json!({"turn": {"id": "turn-8", "status": "inProgress", "items": []}})
+                    }
                     "turn/interrupt" => return vec![],
                     _ => return vec![json!({"id": id, "error": {"code": -32601, "message": "unknown"}})],
                 };
@@ -1248,6 +1304,72 @@ mod tests {
         let fake = codex_daemon(home.path(), true);
         assert!(a.stop(&key(HISTORY)).await.unwrap_err().is_unsupported());
         assert!(!fake.methods().contains(&"turn/interrupt".to_string()));
+    }
+
+    fn reply(text: &str) -> ReplyRequest {
+        ReplyRequest {
+            text: text.into(),
+            cwd: "/w".into(),
+            confirmed: false,
+        }
+    }
+
+    fn sent(fake: &FakeDaemon, method: &str) -> Option<Value> {
+        let all = fake.received.lock().unwrap().clone();
+        all.into_iter()
+            .find(|v| v["method"] == method)
+            .map(|v| v["params"].clone())
+    }
+
+    #[tokio::test]
+    async fn reply_starts_a_turn_on_an_idle_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let fake = codex_daemon(home.path(), true);
+        let out = adapter(home.path())
+            .reply(&key(IDLE), reply(" run the tests "))
+            .await
+            .unwrap();
+        assert!(matches!(out, ReplyOutcome::Sent { .. }), "{out:?}");
+        assert_eq!(
+            sent(&fake, "turn/start").unwrap(),
+            json!({"threadId": IDLE, "input": [{"type": "text", "text": "run the tests", "text_elements": []}]})
+        );
+        assert!(sent(&fake, "turn/steer").is_none());
+    }
+
+    #[tokio::test]
+    async fn reply_steers_the_turn_in_progress() {
+        let home = tempfile::tempdir().unwrap();
+        let fake = codex_daemon(home.path(), true);
+        let out = adapter(home.path())
+            .reply(&key(LIVE), reply("also lint"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&out, ReplyOutcome::Sent { note } if note.contains("turn-7")),
+            "{out:?}"
+        );
+        let steer = sent(&fake, "turn/steer").unwrap();
+        assert_eq!(steer["expectedTurnId"], "turn-7");
+        assert_eq!(steer["input"][0]["text"], "also lint");
+        assert!(sent(&fake, "turn/start").is_none());
+    }
+
+    #[tokio::test]
+    async fn reply_refuses_a_waiting_or_unheld_thread_and_sends_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let a = adapter(home.path());
+        let err = a.reply(&key(IDLE), reply("hi")).await.unwrap_err();
+        assert!(
+            err.to_string().contains("not running in the Codex daemon"),
+            "{err}"
+        );
+        let fake = codex_daemon(home.path(), true);
+        let err = a.reply(&key(WAITING), reply("hi")).await.unwrap_err();
+        assert!(err.to_string().contains("answer its request first"), "{err}");
+        let err = a.reply(&key(HISTORY), reply("hi")).await.unwrap_err();
+        assert!(err.is_unsupported(), "{err}");
+        assert!(sent(&fake, "turn/start").is_none() && sent(&fake, "turn/steer").is_none());
     }
 
     /// A daemon that accepts but never answers costs attach at most the

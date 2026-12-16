@@ -8,6 +8,12 @@
 - **Update (2026-12-10)**: Holding Backspace to clear the prompt could run on into the dialog, which then swallowed the next task, so its Enter deleted the session. Now the key opens the dialog only after resting 1.2 s since it last erased text, typing or pasting closes the dialog, and `agnt delete` needs an explicit `y` (no terminal and no `--yes` means no delete).
 - **Rationale**: The provider owns the conversation data and its safety checks (for example, Claude refuses to drop a worktree with unpushed commits). agnt deleting files itself would bypass those checks and break when the storage layout changes.
 
+## DR: Replying from the list
+- **Date**: 2026-12-16
+- **Context**: Answering a session meant attaching to it, handing it the terminal, and coming back. ADR-0001 deferred a conversation UI in agnt, and replying from the list sends text into sessions, which is a step towards one.
+- **Decision**: `Ctrl+S` sends the prompt's text to the selected session through the provider's own way of continuing it, and nothing else: `claude --bg --resume <uuid> <text>` for a Claude session that is no longer open, and the Codex daemon's `turn/start` or `turn/steer` for a thread it has loaded. A Claude background job that is idle is stopped first, only after a dialog says so, since Claude takes no message from outside an open session. Everything else is refused with the reason: a Claude session that is working, waiting, or open in a terminal (where `--resume` would start a copy), a Codex thread the daemon has not loaded (where `codex exec resume` could run it twice next to a `--no-daemon` terminal), and any session waiting on an approval or an answer the text would not give. Ctrl+S, once a stop key (removed 2026-10-18), is reused.
+- **Rationale**: The provider stays the authority over the session: agnt adds no transport, writes no transcript, and never guesses that a session is safe to continue. Refusing where a second run is possible keeps the rule attach and resume already follow. The pane stays read-only; the prompt was already where text is typed.
+
 ## DR: Answering permission prompts from the list
 - **Date**: 2026-12-11
 - **Context**: A session waiting for permission could only be answered by attaching to it. ADR-0001 deferred building approvals into agnt, because a conversation UI for them widens agnt's scope.

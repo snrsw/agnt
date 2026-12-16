@@ -78,6 +78,26 @@ pub struct AttachPlan {
     pub note: String,
 }
 
+/// Text to send into a session from the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyRequest {
+    pub text: String,
+    /// The session's own directory, where a CLI that continues it runs.
+    pub cwd: PathBuf,
+    /// The user agreed to what `ReplyOutcome::Confirm` asked. Without it, a
+    /// reply that would first stop the session asks instead.
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplyOutcome {
+    /// The session has the text. `note` says what happens to it now.
+    Sent { note: String },
+    /// Sending needs something the user has to agree to first, such as
+    /// stopping the session. Nothing was sent or changed.
+    Confirm { question: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopResult {
     /// The provider confirmed the execution has ended.
@@ -163,6 +183,12 @@ pub trait Adapter: Send + Sync {
     /// `cwd` is the session's own directory: the CLI runs there, because
     /// that is where the conversation is filed and where its tools act.
     async fn resume(&self, key: &SessionKey, cwd: &Path) -> Result<AttachPlan, AdapterError>;
+
+    /// Send text into the session without taking the terminal, through the
+    /// provider's own way of continuing it. Refused, with the reason, where
+    /// that could run the session twice or talk over a request it is waiting
+    /// on.
+    async fn reply(&self, key: &SessionKey, req: ReplyRequest) -> Result<ReplyOutcome, AdapterError>;
 
     async fn stop(&self, key: &SessionKey) -> Result<StopResult, AdapterError>;
 

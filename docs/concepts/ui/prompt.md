@@ -4,7 +4,7 @@ title: Prompt
 description: The always-live input at the bottom - type a task to start, or switch to your real shell with Shift+Tab.
 resource: https://github.com/snrsw/agnt/blob/main/src/shell.rs
 tags: [ui, shell]
-generated: { by: claude-opus-5-5, at: 2026-12-15T00:00:00Z }
+generated: { by: claude-opus-5-5, at: 2026-12-16T00:00:00Z }
 sources:
   - id: readme
     resource: https://github.com/snrsw/agnt/blob/main/README.md
@@ -30,6 +30,7 @@ sources:
 | Input | Result |
 |---|---|
 | Text, then Enter | [Start](/operations/start.md) a session with that task |
+| Text, then `Ctrl+S` | [Reply](/operations/reply.md) to the selected session with that text instead[^app-rs] |
 | `Shift+Enter` | Break the line; the task can span several lines[^app-rs] |
 | Enter on an empty prompt | [Attach or resume](/operations/attach-and-resume.md) the selected session, or open its permission request when it [asks for one](/operations/approve.md) |
 | `Tab` | Switch the agent between Claude and Codex |

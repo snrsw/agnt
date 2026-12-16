@@ -31,6 +31,7 @@ The prompt at the bottom is always live: type a task and press `Enter` to start 
 | Key | Action |
 | --- | --- |
 | type, `Enter` | Start a session with the typed task |
+| type, `Ctrl+S` | Reply to the selected session with the typed text (see below) |
 | `Shift+Enter` | New line in the task (`Alt+Enter` or `Ctrl+J` on terminals that can't report Shift+Enter) |
 | `Enter` on an empty prompt | Attach to the selected session, or open its permission request (see below) |
 | `↑` `↓`, mouse wheel | Move |
@@ -52,6 +53,15 @@ In every dialog, `Enter` confirms and `Esc` backs out.
 ### Coming back from a session
 
 `Enter` hands the terminal to the agent's own CLI until it exits. For a running Claude session that is `claude attach`, which runs inside Claude's agent view: **press `Ctrl+Z` to come back to agnt.** Leaving the session any other way (`←`, `/exit`) opens Claude's agent view instead; quit it to return. The session keeps running either way.
+
+### Replying from the list
+
+Type a reply and press `Ctrl+S` to send it to the selected session without leaving the list. Enter still starts a new session.
+
+- **Claude:** a stopped session continues in the background with your message (`claude --bg --resume`). An idle background session is stopped first, after a dialog asks; commands it left running in the background stop with it. A session that is working, waiting on you, or open in another terminal is refused: attach to reply there.
+- **Codex:** only while the Codex daemon runs the session. An idle one starts a new turn; a working one gets your text added to the turn in progress. One waiting on approval or input is refused.
+
+A refused reply stays in the prompt, with the reason.
 
 ### Answering permission prompts from the list
 
@@ -110,8 +120,8 @@ Stopped sessions and saved history are folded away by default (`Ctrl+O` shows th
 
 | Area | State |
 | --- | --- |
-| Claude | Discover, observe, start, attach, resume, stop, delete |
-| Codex | Discover, start, resume, delete. Observe, attach, and stop through the Codex daemon (experimental App Server) for sessions it hosts; stop interrupts the current turn only. `--no-daemon` sessions stay Unknown |
+| Claude | Discover, observe, start, attach, resume, reply, stop, delete |
+| Codex | Discover, start, resume, delete. Observe, attach, reply, and stop through the Codex daemon (experimental App Server) for sessions it hosts; stop interrupts the current turn only. `--no-daemon` sessions stay Unknown |
 | Git | Branch and uncommitted work of each live session's directory |
 | GitHub | Suggests a live session's PR from its branch through an authenticated `gh` (read-only), shown as a guess (`PR #12?`); none when several open PRs (or several finished ones, none open) share the branch |
 

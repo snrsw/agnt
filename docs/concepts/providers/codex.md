@@ -4,7 +4,7 @@ title: Codex
 description: The provider read from saved history, with running state, attach, and turn interrupts through the local Codex daemon when it hosts the thread.
 resource: https://github.com/snrsw/agnt/blob/main/src/providers/codex.rs
 tags: [providers, codex]
-generated: { by: claude-opus-5-5, at: 2026-12-12T00:00:00Z }
+generated: { by: claude-opus-5-5, at: 2026-12-16T00:00:00Z }
 sources:
   - id: codex-rs
     resource: https://github.com/snrsw/agnt/blob/main/src/providers/codex.rs
@@ -33,6 +33,7 @@ Running state comes from somewhere else: the **Codex daemon**. Interactive `code
 | start | Hand the terminal to `codex` with the prompt and directory; the new session is discovered afterwards |
 | attach | Hand the terminal to `codex resume <id>`, only while the daemon has the thread loaded |
 | resume | Hand the terminal to `codex resume <id>` |
+| reply | `turn/start` on an idle thread, `turn/steer` on a running turn, only while the daemon has the thread loaded; refused while it waits on approval or input ([Reply from the list](/operations/reply.md)) |
 | stop | **Interrupt the current turn** (`turn/interrupt`). The session stays open |
 | delete | `codex delete --force <id>`, after agnt's own confirmation |
 | preview | Unsupported |

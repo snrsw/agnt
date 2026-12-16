@@ -4,7 +4,7 @@ title: Claude Code
 description: The provider with full support, driven through `claude agents --json`, `--bg`, `attach`, `stop`, and `rm`.
 resource: https://github.com/snrsw/agnt/blob/main/src/providers/claude.rs
 tags: [providers, claude]
-generated: { by: claude-opus-5-5, at: 2026-10-18T00:00:00Z }
+generated: { by: claude-opus-5-5, at: 2026-12-16T00:00:00Z }
 sources:
   - id: claude-rs
     resource: https://github.com/snrsw/agnt/blob/main/src/providers/claude.rs
@@ -24,6 +24,7 @@ All operations go through the official `claude` CLI.[^claude-rs]
 | start | `claude --bg <prompt>` in the chosen directory |
 | attach | `claude attach <job id>` |
 | resume | `claude --resume <conversation uuid>` |
+| reply | `claude --bg --resume <conversation uuid> <text>` in the session's directory; an idle job is stopped first, after the user agrees; refused while it works, waits or is open in a terminal ([Reply from the list](/operations/reply.md)) |
 | stop | `claude stop <job id>` |
 | delete | `claude stop` if still listed as active, then `claude rm` |
 | preview | Unsupported: `claude logs` returns the terminal screen, not the conversation |

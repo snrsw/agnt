@@ -20,8 +20,8 @@ use serde::Deserialize;
 
 use super::process::{find_in_path, run, version_of};
 use super::{
-    Adapter, AdapterError, AttachPlan, Discovery, RuntimeUpdate, StartOutcome, StartRequest, StartResult,
-    StopResult,
+    Adapter, AdapterError, AttachPlan, Discovery, ReplyOutcome, ReplyRequest, RuntimeUpdate, StartOutcome,
+    StartRequest, StartResult, StopResult,
 };
 use crate::model::{
     Capabilities, Operation, Origin, Provider, Runtime, RuntimeHandle, RuntimeState, Session, SessionKey,
@@ -155,21 +155,51 @@ impl AgentEntry {
     }
 }
 
+/// How long a reply waits for a stopped session to leave the active
+/// listing before continuing it, which would otherwise start a copy.
+const STOP_SETTLE: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Clone)]
 pub struct ClaudeAdapter {
     binary: Option<PathBuf>,
+    /// See `STOP_SETTLE`; shorter in tests.
+    settle: Duration,
 }
 
 impl ClaudeAdapter {
     pub fn detect() -> Self {
         Self {
             binary: find_in_path(BINARY),
+            settle: STOP_SETTLE,
         }
     }
 
     pub fn with_binary(path: impl Into<PathBuf>) -> Self {
         Self {
             binary: Some(path.into()),
+            settle: STOP_SETTLE,
+        }
+    }
+
+    /// Wait until the active listing no longer shows `session_id`.
+    async fn wait_until_inactive(&self, session_id: &str) -> Result<(), AdapterError> {
+        let deadline = tokio::time::Instant::now() + self.settle;
+        loop {
+            if !self
+                .list(false)
+                .await?
+                .iter()
+                .any(|e| e.native_id() == session_id)
+            {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(AdapterError::Timeout {
+                    command: "claude stop (still listed as active; nothing was sent)".into(),
+                    timeout_ms: self.settle.as_millis() as u64,
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
 
@@ -223,6 +253,29 @@ pub const INTERACTIVE_REASON: &str =
 /// Why resume is refused for a session running interactively elsewhere.
 pub const RESUME_INTERACTIVE_REASON: &str =
     "this session is running interactively in another terminal; resuming it here would run it twice";
+
+/// Why a reply is refused for a session that is open in its own terminal.
+pub const REPLY_INTERACTIVE_REASON: &str =
+    "this session is open interactively in another terminal; reply there";
+
+/// Why a reply is refused while a background job works or waits. Claude
+/// takes a message mid-turn only in the session itself.
+pub const REPLY_BUSY_REASON: &str =
+    "it is working or waiting on you; attach (Enter on an empty prompt) to reply in the session";
+
+/// What a reply to an idle background job does, asked before it is done.
+pub const REPLY_IDLE_QUESTION: &str = "This session is idle but still open in Claude's background service, \
+which takes no message from outside it. Replying stops it, then continues it in the background with your message, \
+under the same ID. Commands it left running in the background stop with it.";
+
+/// Why a reply that would start with `-` is refused: `claude` would read it
+/// as an option.
+pub const REPLY_DASH_REASON: &str =
+    "a reply starting with '-' would be read as an option by `claude`; start it with something else";
+
+/// What Claude does with a reply, as `agnt doctor` says it.
+pub const REPLY_NOTE: &str =
+    "continues a stopped or idle session in the background; refused while it works or waits";
 
 /// True when the active listing shows `session_id` as an interactive
 /// session, one with no background job handle.
@@ -302,6 +355,7 @@ impl Adapter for ClaudeAdapter {
                 start: Support::Supported,
                 attach: Support::Supported,
                 resume: Support::Supported,
+                reply: Support::supported_as(REPLY_NOTE),
                 stop: Support::Supported,
                 delete: Support::Supported,
             },
@@ -429,6 +483,71 @@ impl Adapter for ClaudeAdapter {
             note: "Reopening the saved conversation. This does not reattach to a run that was already going."
                 .into(),
         })
+    }
+
+    /// `claude --bg --resume <id> <text>` continues the conversation in the
+    /// background under the same ID, but only once nothing has it open:
+    /// with the session still active it starts a copy instead. So a stopped
+    /// session is continued at once, an idle background job is stopped
+    /// first once the user agrees, and anything working, waiting, or open
+    /// in a terminal is refused.
+    async fn reply(&self, key: &SessionKey, req: ReplyRequest) -> Result<ReplyOutcome, AdapterError> {
+        let bin = self.bin(Operation::Reply)?;
+        let refuse = |reason: &str| AdapterError::Unsupported {
+            provider: Provider::Claude,
+            operation: Operation::Reply,
+            reason: reason.into(),
+        };
+        let text = req.text.trim();
+        if text.starts_with('-') {
+            return Err(refuse(REPLY_DASH_REASON));
+        }
+        let id = key.native_session_id.as_str();
+        let active = self.list(false).await?;
+        if let Some(entry) = active.iter().find(|e| e.native_id() == id) {
+            let Some(job) = entry.id.clone() else {
+                return Err(refuse(REPLY_INTERACTIVE_REASON));
+            };
+            if entry.runtime_state(true) != RuntimeState::Idle {
+                return Err(refuse(REPLY_BUSY_REASON));
+            }
+            if !req.confirmed {
+                return Ok(ReplyOutcome::Confirm {
+                    question: REPLY_IDLE_QUESTION.into(),
+                });
+            }
+            run(bin, &["stop", &job], None, STOP_TIMEOUT).await?;
+            self.wait_until_inactive(id).await?;
+        }
+        let out = run(
+            bin,
+            &["--bg", "--resume", id, text],
+            Some(&req.cwd),
+            START_TIMEOUT,
+        )
+        .await?;
+        let printed = String::from_utf8_lossy(&out.stdout);
+        let handle = printed
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        // Claude starts a copy when it thinks the session is still running.
+        // The copy has another ID, so this one missing from the listing
+        // says the reply went there.
+        let continued = self
+            .list(false)
+            .await
+            .map(|es| es.iter().any(|e| e.native_id() == id))
+            .unwrap_or(true);
+        let note = if continued {
+            "sent; Claude continues the session in the background".to_string()
+        } else {
+            format!(
+                "Claude took the reply as `{handle}` but does not list it under this session; it may have started a copy"
+            )
+        };
+        Ok(ReplyOutcome::Sent { note })
     }
 
     async fn stop(&self, key: &SessionKey) -> Result<StopResult, AdapterError> {
@@ -657,7 +776,7 @@ mod tests {
         let mut perms = std::fs::metadata(&bin).unwrap().permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
         std::fs::set_permissions(&bin, perms).unwrap();
-        (ClaudeAdapter { binary: Some(bin) }, log)
+        (ClaudeAdapter::with_binary(bin), log)
     }
 
     #[tokio::test]
@@ -678,9 +797,155 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "rm 98f57e7a\n");
     }
 
+    /// A fake `claude` whose active listing is the file `active.json`, so
+    /// commands can change it: `stop` empties it when `stop_clears`, and
+    /// `--bg --resume <id>` lists `<id>` as working. Every other command is
+    /// recorded with the directory it ran in.
+    fn stateful_claude(dir: &Path, active: &str, stop_clears: bool) -> (ClaudeAdapter, PathBuf) {
+        let log = dir.join("calls");
+        let bin = dir.join("claude");
+        std::fs::write(dir.join("active.json"), active).unwrap();
+        std::fs::write(dir.join("all.json"), COMPLETED).unwrap();
+        let clear = if stop_clears {
+            format!("echo '[]' > {}/active.json", dir.display())
+        } else {
+            ":".into()
+        };
+        let script = format!(
+            r#"#!/bin/sh
+d={d}
+if [ "$1" = agents ]; then
+  if [ "$3" = --all ]; then cat $d/all.json; else cat $d/active.json; fi
+  exit 0
+fi
+echo "$* @ $(pwd -P)" >> {log}
+case "$1" in
+  stop) {clear} ;;
+  --bg) echo "[{{\"id\":\"n1\",\"sessionId\":\"$3\",\"kind\":\"background\",\"state\":\"working\"}}]" > $d/active.json; echo n1 ;;
+esac
+"#,
+            d = dir.display(),
+            log = log.display(),
+        );
+        std::fs::write(&bin, script).unwrap();
+        let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(&bin, perms).unwrap();
+        let mut a = ClaudeAdapter::with_binary(bin);
+        a.settle = Duration::from_millis(300);
+        (a, log)
+    }
+
+    fn reply_to(dir: &Path, confirmed: bool) -> ReplyRequest {
+        ReplyRequest {
+            text: "  carry on with the tests  ".into(),
+            cwd: dir.to_path_buf(),
+            confirmed,
+        }
+    }
+
+    fn calls(log: &Path) -> String {
+        std::fs::read_to_string(log).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn reply_continues_a_stopped_session_in_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, log) = stateful_claude(dir.path(), SAMPLE, true);
+        let key = SessionKey::new(Provider::Claude, "98f57e7a-80ed-4212-b681-88cd88424c6c");
+        let out = a.reply(&key, reply_to(dir.path(), false)).await.unwrap();
+        assert!(
+            matches!(&out, ReplyOutcome::Sent { note } if note.contains("continues")),
+            "{out:?}"
+        );
+        let here = dir.path().canonicalize().unwrap();
+        assert_eq!(
+            calls(&log),
+            format!(
+                "--bg --resume 98f57e7a-80ed-4212-b681-88cd88424c6c carry on with the tests @ {}\n",
+                here.display()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn reply_refuses_a_session_that_works_waits_or_runs_in_a_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, log) = stateful_claude(dir.path(), SAMPLE, true);
+        for id in [
+            "3f6a6553-7021-4f78-b4fc-5803a9340fe9", // working
+            "5175105c-ec25-4624-a2f9-9addbe8d6ec3", // blocked
+        ] {
+            let err = a
+                .reply(&SessionKey::new(Provider::Claude, id), reply_to(dir.path(), true))
+                .await
+                .unwrap_err();
+            assert!(
+                err.is_unsupported() && err.to_string().contains("attach"),
+                "{err}"
+            );
+        }
+        let (a, _) = stateful_claude(dir.path(), WITH_INTERACTIVE, true);
+        let key = SessionKey::new(Provider::Claude, "7c0e5c1a-1111-4222-8333-944455556666");
+        let err = a.reply(&key, reply_to(dir.path(), true)).await.unwrap_err();
+        assert!(err.to_string().contains("interactively"), "{err}");
+        assert_eq!(calls(&log), "", "nothing was run");
+    }
+
+    #[tokio::test]
+    async fn reply_to_an_idle_job_asks_then_stops_and_continues_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, log) = stateful_claude(dir.path(), SAMPLE, true);
+        let key = SessionKey::new(Provider::Claude, "450b4952-286f-4761-a89b-33d40a4fad2e");
+        let out = a.reply(&key, reply_to(dir.path(), false)).await.unwrap();
+        assert!(
+            matches!(&out, ReplyOutcome::Confirm { question } if question.contains("stops it")),
+            "{out:?}"
+        );
+        assert_eq!(calls(&log), "", "asking changes nothing");
+
+        let out = a.reply(&key, reply_to(dir.path(), true)).await.unwrap();
+        assert!(matches!(out, ReplyOutcome::Sent { .. }), "{out:?}");
+        let lines: Vec<String> = calls(&log)
+            .lines()
+            .map(|l| l.split(" @ ").next().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "stop 450b4952",
+                "--bg --resume 450b4952-286f-4761-a89b-33d40a4fad2e carry on with the tests"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn reply_sends_nothing_when_the_stopped_job_stays_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, log) = stateful_claude(dir.path(), SAMPLE, false);
+        let key = SessionKey::new(Provider::Claude, "450b4952-286f-4761-a89b-33d40a4fad2e");
+        let err = a.reply(&key, reply_to(dir.path(), true)).await.unwrap_err();
+        assert!(matches!(err, AdapterError::Timeout { .. }), "{err}");
+        assert!(!calls(&log).contains("--resume"), "{}", calls(&log));
+    }
+
+    #[tokio::test]
+    async fn reply_starting_with_a_dash_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, log) = stateful_claude(dir.path(), SAMPLE, true);
+        let key = SessionKey::new(Provider::Claude, "98f57e7a-80ed-4212-b681-88cd88424c6c");
+        let mut req = reply_to(dir.path(), true);
+        req.text = "--help".into();
+        assert!(a.reply(&key, req).await.unwrap_err().is_unsupported());
+        assert_eq!(calls(&log), "");
+    }
+
     #[tokio::test]
     async fn missing_binary_is_unsupported_everywhere() {
-        let a = ClaudeAdapter { binary: None };
+        let a = ClaudeAdapter {
+            binary: None,
+            settle: STOP_SETTLE,
+        };
         let caps = a.capabilities().await;
         for op in Operation::ALL {
             assert!(!caps.get(op).is_supported(), "{op:?}");

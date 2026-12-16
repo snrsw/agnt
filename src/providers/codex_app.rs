@@ -27,7 +27,8 @@
 //!   daemon's `/daemon/shutdown` path.
 //! - It declares `experimentalApi: false` and uses stable-tier methods only:
 //!   `initialize`, `thread/loaded/list`, `thread/read`, `thread/turns/list`,
-//!   and `turn/interrupt`.
+//!   `turn/interrupt`, and, to reply from the list, `turn/start` and
+//!   `turn/steer`.
 //! - It never answers a server-initiated request. Approval requests belong
 //!   to the client that owns the turn. Notifications are ignored too.
 //! - It opens one connection per operation and closes it after. A
@@ -614,6 +615,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         .map(|_| ())
     }
 
+    /// Start a new turn on an idle thread with `text` as the user's message.
+    pub async fn start_turn(&mut self, thread_id: &str, text: &str) -> Result<(), AppServerError> {
+        self.request(
+            "turn/start",
+            json!({ "threadId": thread_id, "input": user_text(text) }),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Add `text` to `turn_id`, the turn in progress. The daemon refuses
+    /// when another turn is running by then.
+    pub async fn steer(&mut self, thread_id: &str, turn_id: &str, text: &str) -> Result<(), AppServerError> {
+        self.request(
+            "turn/steer",
+            json!({ "threadId": thread_id, "expectedTurnId": turn_id, "input": user_text(text) }),
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// Close politely, within the connection's deadline. Errors are
     /// ignored: the connection is done with, and dropping it closes it.
     pub async fn close(mut self) {
@@ -624,6 +646,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         })
         .await;
     }
+}
+
+/// The `input` of a turn: the user's text, with no UI spans in it.
+fn user_text(text: &str) -> Value {
+    json!([{ "type": "text", "text": text, "text_elements": [] }])
 }
 
 /// `Some` when `value` is the response to request `id`: its result, or the
